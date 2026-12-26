@@ -1,11 +1,13 @@
 import * as THREE from 'three';
 import './style.css';
+import { SoundEngine } from './audio/SoundEngine';
 import { CameraController } from './camera/CameraController';
-import { TrainPhysics } from './physics/TrainPhysics';
+import { START_S, TrainPhysics } from './physics/TrainPhysics';
+import { LHBTrainRake } from './train/LHBCoach';
 import { BOGIE_PIVOT_OFFSET, WDP4D } from './train/WDP4D';
 import { HUD } from './ui/HUD';
 import { Environment } from './world/Environment';
-import { Station } from './world/Station';
+import { StationManager } from './world/Station';
 import { TrackSpline } from './world/TrackSpline';
 
 const WORLD_UP = new THREE.Vector3(0, 1, 0);
@@ -24,41 +26,94 @@ function bootstrap(): void {
   renderer.shadowMap.enabled = true;
   renderer.shadowMap.type = THREE.PCFShadowMap;
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
-  renderer.toneMappingExposure = 1.05;
+  renderer.toneMappingExposure = 1.08;
 
   const scene = new THREE.Scene();
 
-  // camera.far = 260 paired with FogExp2 for smooth Android 60 FPS distance fade
+  // camera.far = 300 paired with warm golden-hour FogExp2
   const camera = new THREE.PerspectiveCamera(
     58,
     window.innerWidth / Math.max(1, window.innerHeight),
     0.25,
-    260
+    300
   );
 
   const spline = new TrackSpline();
   const environment = new Environment(scene, spline);
-  const station = new Station(scene, spline);
+  const stationManager = new StationManager(scene, spline);
   const loco = new WDP4D(scene);
+  const lhbRake = new LHBTrainRake(scene);
+  lhbRake.reset(START_S);
+
   const physics = new TrainPhysics(spline);
+  const sound = new SoundEngine();
   const camCtrl = new CameraController(canvas);
 
+  const unlockAudio = () => sound.unlock();
+  window.addEventListener('pointerdown', unlockAudio, { passive: true });
+  window.addEventListener('keydown', unlockAudio, { passive: true });
+
+  const toggleFullscreenLandscape = async () => {
+    try {
+      if (!document.fullscreenElement) {
+        await document.documentElement.requestFullscreen();
+        const orientation = screen.orientation as ScreenOrientation & {
+          lock?: (type: string) => Promise<void>;
+        };
+        if (orientation?.lock) {
+          await orientation.lock('landscape').catch(() => {});
+        }
+      } else {
+        await document.exitFullscreen();
+      }
+    } catch {
+      // Ignore on browsers where fullscreen/orientation lock is unsupported
+    }
+  };
+
+  const resetAll = () => {
+    spline.reset();
+    physics.reset();
+    environment.reset();
+    stationManager.reset();
+    lhbRake.reset(START_S);
+    hud.setThrottleUI(0);
+    camCtrl.resetView();
+  };
+
   const hud = new HUD(hudRoot, {
-    onThrottleChange: (notch) => physics.setThrottle(notch),
-    onBrakeHold: (held) => physics.setServiceBrake(held),
-    onEmergencyBrakeToggle: () => physics.toggleEmergencyBrake(),
+    onThrottleChange: (notch) => {
+      sound.unlock();
+      physics.setThrottle(notch);
+    },
+    onBrakeHold: (held) => {
+      sound.unlock();
+      physics.setServiceBrake(held);
+    },
+    onEmergencyBrakeToggle: () => {
+      sound.unlock();
+      physics.toggleEmergencyBrake();
+    },
+    onHornHold: (held) => sound.setHorn(held),
     onToggleCamera: () => {
       const mode = camCtrl.toggleMode();
       hud.setCameraLabel(mode);
     },
-    onRestartRun: () => {
-      physics.reset();
-      hud.setThrottleUI(0);
-      camCtrl.resetView();
+    onToggleMute: () => {
+      sound.unlock();
+      return sound.toggleMute();
     },
+    onToggleFullscreen: () => {
+      void toggleFullscreenLandscape();
+    },
+    onContinueRoute: () => physics.continueToNextStation(),
+    onRestartRun: resetAll,
   });
 
-  // Desktop keyboard shortcuts (handy for testing alongside Android touch controls)
+  document.addEventListener('fullscreenchange', () => {
+    hud.setFullscreenUI(Boolean(document.fullscreenElement));
+  });
+
   window.addEventListener('keydown', (e) => {
     if (e.repeat) return;
     if (e.key === 'w' || e.key === 'W' || e.key === 'ArrowUp') {
@@ -69,19 +124,24 @@ function bootstrap(): void {
       physics.setServiceBrake(true);
     } else if (e.key === 'e' || e.key === 'E') {
       physics.toggleEmergencyBrake();
+    } else if (e.key === 'h' || e.key === 'H') {
+      sound.setHorn(true);
+    } else if (e.key === 'm' || e.key === 'M') {
+      const muted = sound.toggleMute();
+      hud.setMuteUI(muted);
     } else if (e.key === 'c' || e.key === 'C') {
       const mode = camCtrl.toggleMode();
       hud.setCameraLabel(mode);
     } else if (e.key === 'r' || e.key === 'R') {
-      physics.reset();
-      hud.setThrottleUI(0);
-      camCtrl.resetView();
+      resetAll();
     }
   });
 
   window.addEventListener('keyup', (e) => {
     if (e.key === ' ' || e.key === 'b' || e.key === 'B') {
       physics.setServiceBrake(false);
+    } else if (e.key === 'h' || e.key === 'H') {
+      sound.setHorn(false);
     }
   });
 
@@ -124,7 +184,7 @@ function bootstrap(): void {
 
     const telemetry = physics.step(dt);
 
-    // Sample front & rear bogie pivots on the broad-gauge track spline
+    // 1. Sample front & rear bogie pivots for WDP-4D
     spline.sampleInto(telemetry.s + BOGIE_PIVOT_OFFSET, fPos, fTan, fRight, fUp);
     spline.sampleInto(telemetry.s - BOGIE_PIVOT_OFFSET, rPos, rTan, rRight, rUp);
 
@@ -137,7 +197,6 @@ function bootstrap(): void {
     loco.root.position.copy(bodyMid);
     loco.root.quaternion.setFromRotationMatrix(bodyBasis);
 
-    // Swivel both 3-axle Co-Co bogies independently to hug track curvature
     invRootQuat.copy(loco.root.quaternion).invert();
     localBogieTan.copy(fTan).applyQuaternion(invRootQuat);
     loco.frontBogie.rotation.y = Math.atan2(localBogieTan.x, localBogieTan.z);
@@ -156,9 +215,14 @@ function bootstrap(): void {
       telemetry.emitSparks
     );
 
-    camCtrl.update(camera, loco, dt);
-    environment.update(camera.position, loco.root.position);
-    station.update(elapsed);
+    // 2. Update 6 LHB Express Coaches behind WDP-4D
+    lhbRake.update(spline, telemetry.s, telemetry.speedMs, dt, elapsed);
+
+    // 3. Stream world chunks & stations, update camera, audio, and HUD
+    environment.update(camera.position, loco.root.position, telemetry.s);
+    stationManager.update(telemetry.s, elapsed);
+    camCtrl.update(camera, loco, spline, telemetry.s, dt);
+    sound.update(telemetry);
     hud.update(telemetry);
 
     renderer.render(scene, camera);

@@ -26,27 +26,25 @@ function finalizeTexture(
 
 export function createBallastTexture(): THREE.CanvasTexture {
   const [canvas, ctx] = makeCanvas(512, 512);
-  ctx.fillStyle = '#5c5852';
+  ctx.fillStyle = '#68635b';
   ctx.fillRect(0, 0, 512, 512);
 
-  // Subtle center rust/oil track staining
   const centerGrad = ctx.createLinearGradient(0, 0, 512, 0);
-  centerGrad.addColorStop(0, 'rgba(35, 32, 28, 0.25)');
-  centerGrad.addColorStop(0.25, 'rgba(80, 74, 66, 0.0)');
-  centerGrad.addColorStop(0.5, 'rgba(65, 45, 30, 0.28)');
-  centerGrad.addColorStop(0.75, 'rgba(80, 74, 66, 0.0)');
-  centerGrad.addColorStop(1, 'rgba(35, 32, 28, 0.25)');
+  centerGrad.addColorStop(0, 'rgba(38, 35, 30, 0.22)');
+  centerGrad.addColorStop(0.25, 'rgba(90, 84, 75, 0)');
+  centerGrad.addColorStop(0.5, 'rgba(72, 50, 34, 0.25)');
+  centerGrad.addColorStop(0.75, 'rgba(90, 84, 75, 0)');
+  centerGrad.addColorStop(1, 'rgba(38, 35, 30, 0.22)');
   ctx.fillStyle = centerGrad;
   ctx.fillRect(0, 0, 512, 512);
 
-  // Crushed granite stones
   let seed = 1337;
   const rand = () => {
     seed = (seed * 16807) % 2147483647;
     return (seed - 1) / 2147483646;
   };
 
-  const tones = ['#736e66', '#524e48', '#868076', '#423f3a', '#686058', '#968f84'];
+  const tones = ['#7d776f', '#5b564f', '#928c82', '#4a4640', '#736a60', '#a39c90'];
   for (let i = 0; i < 6500; i++) {
     const x = rand() * 512;
     const y = rand() * 512;
@@ -65,7 +63,7 @@ export function createBallastTexture(): THREE.CanvasTexture {
 
 export function createConcreteTexture(): THREE.CanvasTexture {
   const [canvas, ctx] = makeCanvas(256, 256);
-  ctx.fillStyle = '#9a968e';
+  ctx.fillStyle = '#aba69d';
   ctx.fillRect(0, 0, 256, 256);
 
   let seed = 4242;
@@ -78,13 +76,12 @@ export function createConcreteTexture(): THREE.CanvasTexture {
     const x = rand() * 256;
     const y = rand() * 256;
     const r = 1 + rand() * 2.5;
-    const v = Math.floor(125 + rand() * 45);
+    const v = Math.floor(138 + rand() * 45);
     ctx.fillStyle = `rgba(${v}, ${v - 2}, ${v - 6}, 0.35)`;
     ctx.fillRect(x, y, r, r);
   }
 
-  // Subtle joint lines
-  ctx.strokeStyle = 'rgba(55, 52, 48, 0.25)';
+  ctx.strokeStyle = 'rgba(65, 62, 58, 0.22)';
   ctx.lineWidth = 2;
   for (let y = 0; y < 256; y += 64) {
     ctx.beginPath();
@@ -96,10 +93,17 @@ export function createConcreteTexture(): THREE.CanvasTexture {
   return finalizeTexture(canvas, 1, 1, true);
 }
 
+/**
+ * Vibrant Indian countryside patchwork procedural texture:
+ * lush green paddy/wheat fields, golden mustard/harvest plots, red-ochre dirt paths,
+ * and grassy verge texture.
+ */
 export function createTerrainTexture(): THREE.CanvasTexture {
-  const [canvas, ctx] = makeCanvas(512, 512);
-  ctx.fillStyle = '#7c7651';
-  ctx.fillRect(0, 0, 512, 512);
+  const [canvas, ctx] = makeCanvas(1024, 1024);
+
+  // Base vibrant meadow green
+  ctx.fillStyle = '#5c8f3b';
+  ctx.fillRect(0, 0, 1024, 1024);
 
   let seed = 9001;
   const rand = () => {
@@ -107,28 +111,77 @@ export function createTerrainTexture(): THREE.CanvasTexture {
     return (seed - 1) / 2147483646;
   };
 
-  const patches = ['#6c6943', '#8b7b55', '#5f6841', '#94865f', '#725d42'];
-  for (let i = 0; i < 2200; i++) {
-    const x = rand() * 512;
-    const y = rand() * 512;
-    const r = 4 + rand() * 18;
-    ctx.fillStyle = patches[Math.floor(rand() * patches.length)];
-    ctx.globalAlpha = 0.28;
+  // Agricultural patchwork plots (paddy green, golden mustard, fresh grass, tilled soil)
+  const plotPalette = [
+    '#4f8c33', // lush paddy green
+    '#66a13c', // sunlit crop green
+    '#dfb42b', // golden mustard field
+    '#c79b2c', // harvest wheat gold
+    '#749c44', // grassy pasture
+    '#876745', // freshly tilled soil
+    '#55813a', // deep field green
+  ];
+
+  const grid = 6;
+  const cell = 1024 / grid;
+  for (let gx = 0; gx < grid; gx++) {
+    for (let gy = 0; gy < grid; gy++) {
+      const col = plotPalette[(gx * 5 + gy * 3 + Math.floor(rand() * 3)) % plotPalette.length];
+      ctx.fillStyle = col;
+      ctx.fillRect(gx * cell + 3, gy * cell + 3, cell - 6, cell - 6);
+
+      // Subtle crop plow rows inside each field plot
+      ctx.strokeStyle = 'rgba(255, 255, 230, 0.09)';
+      ctx.lineWidth = 2;
+      const horizontal = (gx + gy) % 2 === 0;
+      for (let line = 10; line < cell - 8; line += 10) {
+        ctx.beginPath();
+        if (horizontal) {
+          ctx.moveTo(gx * cell + 6, gy * cell + line);
+          ctx.lineTo((gx + 1) * cell - 6, gy * cell + line);
+        } else {
+          ctx.moveTo(gx * cell + line, gy * cell + 6);
+          ctx.lineTo(gx * cell + line, (gy + 1) * cell - 6);
+        }
+        ctx.stroke();
+      }
+
+      // Grassy earthen bunds (medh) separating Indian farm fields
+      ctx.strokeStyle = '#6c7c3e';
+      ctx.lineWidth = 6;
+      ctx.strokeRect(gx * cell, gy * cell, cell, cell);
+    }
+  }
+
+  // Winding rural dirt footpath across the fields
+  ctx.strokeStyle = '#a47c52';
+  ctx.lineWidth = 14;
+  ctx.lineCap = 'round';
+  ctx.beginPath();
+  ctx.moveTo(0, 340);
+  ctx.bezierCurveTo(320, 310, 680, 420, 1024, 340);
+  ctx.stroke();
+
+  // Organic grass/wildflower stipples for rich ground detail
+  for (let i = 0; i < 3200; i++) {
+    const x = rand() * 1024;
+    const y = rand() * 1024;
+    const r = 2 + rand() * 7;
+    ctx.fillStyle = rand() > 0.35 ? 'rgba(92, 148, 52, 0.24)' : 'rgba(225, 190, 70, 0.2)';
     ctx.beginPath();
     ctx.arc(x, y, r, 0, Math.PI * 2);
     ctx.fill();
   }
-  ctx.globalAlpha = 1;
 
   return finalizeTexture(canvas, 1, 1, true);
 }
 
 export function createChevronTexture(): THREE.CanvasTexture {
   const [canvas, ctx] = makeCanvas(512, 128);
-  ctx.fillStyle = '#1d1e20';
+  ctx.fillStyle = '#1b1d1f';
   ctx.fillRect(0, 0, 512, 128);
 
-  ctx.fillStyle = '#e8ad15';
+  ctx.fillStyle = '#f2b705';
   const stripeW = 36;
   for (let x = -128; x < 640; x += stripeW * 2) {
     ctx.beginPath();
@@ -140,11 +193,10 @@ export function createChevronTexture(): THREE.CanvasTexture {
     ctx.fill();
   }
 
-  // Subtle grime
   const grime = ctx.createLinearGradient(0, 0, 0, 128);
-  grime.addColorStop(0, 'rgba(0,0,0,0.35)');
-  grime.addColorStop(0.5, 'rgba(0,0,0,0.0)');
-  grime.addColorStop(1, 'rgba(30,22,15,0.45)');
+  grime.addColorStop(0, 'rgba(0,0,0,0.22)');
+  grime.addColorStop(0.5, 'rgba(0,0,0,0)');
+  grime.addColorStop(1, 'rgba(20,16,12,0.32)');
   ctx.fillStyle = grime;
   ctx.fillRect(0, 0, 512, 128);
 
@@ -158,28 +210,23 @@ export function createStationBoardTexture(
 ): THREE.CanvasTexture {
   const [canvas, ctx] = makeCanvas(1024, 384);
 
-  // Iconic Indian Railways bright golden-yellow board
-  ctx.fillStyle = '#f5be0b';
+  ctx.fillStyle = '#f6c30d';
   ctx.fillRect(0, 0, 1024, 384);
 
-  // Subtle metallic weathering gradient
   const grad = ctx.createLinearGradient(0, 0, 0, 384);
-  grad.addColorStop(0, 'rgba(255,255,255,0.12)');
+  grad.addColorStop(0, 'rgba(255,255,255,0.14)');
   grad.addColorStop(0.85, 'rgba(0,0,0,0)');
-  grad.addColorStop(1, 'rgba(40,30,10,0.2)');
+  grad.addColorStop(1, 'rgba(40,30,10,0.16)');
   ctx.fillStyle = grad;
   ctx.fillRect(0, 0, 1024, 384);
 
-  // Crisp black outer border
-  ctx.strokeStyle = '#161616';
+  ctx.strokeStyle = '#141414';
   ctx.lineWidth = 18;
   ctx.strokeRect(18, 18, 988, 348);
 
-  // Inner thin hairline
   ctx.lineWidth = 4;
   ctx.strokeRect(36, 36, 952, 312);
 
-  // Text
   ctx.fillStyle = '#141414';
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
@@ -187,11 +234,11 @@ export function createStationBoardTexture(
   ctx.font = 'bold 54px sans-serif';
   ctx.fillText(hindi, 512, 108);
 
-  ctx.font = '900 108px "Arial Black", "Helvetica Neue", Arial, sans-serif';
+  ctx.font = '900 100px "Arial Black", "Helvetica Neue", Arial, sans-serif';
   ctx.fillText(english, 512, 212);
 
   ctx.font = 'bold 34px "Helvetica Neue", Arial, sans-serif';
-  ctx.fillStyle = '#252525';
+  ctx.fillStyle = '#242424';
   ctx.fillText(subtext, 512, 304);
 
   const tex = finalizeTexture(canvas, 1, 1, true);
@@ -202,15 +249,13 @@ export function createStationBoardTexture(
 
 export function createKmPostTexture(kmLabel: string): THREE.CanvasTexture {
   const [canvas, ctx] = makeCanvas(256, 256);
-  ctx.fillStyle = '#f2ede0';
+  ctx.fillStyle = '#f5f0e4';
   ctx.fillRect(0, 0, 256, 256);
 
-  // Yellow top band
-  ctx.fillStyle = '#eab308';
+  ctx.fillStyle = '#f5b800';
   ctx.fillRect(0, 0, 256, 68);
 
-  // Black border
-  ctx.strokeStyle = '#1c1c1c';
+  ctx.strokeStyle = '#1a1a1a';
   ctx.lineWidth = 8;
   ctx.strokeRect(4, 4, 248, 248);
 
@@ -229,28 +274,24 @@ export function createKmPostTexture(kmLabel: string): THREE.CanvasTexture {
   return tex;
 }
 
-/**
- * Draws the Indian Railways circular emblem badge at (cx, cy).
- */
 function drawIREmblem(ctx: CanvasRenderingContext2D, cx: number, cy: number, radius: number): void {
   ctx.save();
   ctx.translate(cx, cy);
 
   ctx.beginPath();
   ctx.arc(0, 0, radius, 0, Math.PI * 2);
-  ctx.fillStyle = '#b91c1c';
+  ctx.fillStyle = '#c81e1e';
   ctx.fill();
   ctx.lineWidth = Math.max(2, radius * 0.12);
-  ctx.strokeStyle = '#f5e8cc';
+  ctx.strokeStyle = '#faf3e6';
   ctx.stroke();
 
   ctx.beginPath();
   ctx.arc(0, 0, radius * 0.65, 0, Math.PI * 2);
-  ctx.strokeStyle = '#f5e8cc';
+  ctx.strokeStyle = '#faf3e6';
   ctx.lineWidth = Math.max(1.5, radius * 0.08);
   ctx.stroke();
 
-  // Inner star/wheel spokes
   for (let i = 0; i < 8; i++) {
     const a = (i * Math.PI) / 4;
     ctx.beginPath();
@@ -262,91 +303,88 @@ function drawIREmblem(ctx: CanvasRenderingContext2D, cx: number, cy: number, rad
 }
 
 /**
- * Creates the iconic ERS Orange & Cream livery texture for the WDP-4D long hood sides.
- * UV maps along length (U: 0..1) and height (V: 0..1 from bottom sill to upper roof).
+ * Polished ERS Orange & Cream livery texture for WDP-4D long hood sides:
+ * vibrant saffron-orange + warm cream + dark maroon pinstripe + dark slate-grey roof.
  */
 export function createWDP4DHoodSideTexture(): THREE.CanvasTexture {
   const [canvas, ctx] = makeCanvas(2048, 512);
 
-  // Base: Vibrant Saffron-Orange lower & mid hood
-  ctx.fillStyle = '#e25614';
+  // Vibrant Saffron-Orange lower & mid hood
+  ctx.fillStyle = '#ff621a';
   ctx.fillRect(0, 0, 2048, 512);
 
-  // Dark charcoal upper roof / radiator hood rim (top 18%)
-  ctx.fillStyle = '#2b2f35';
+  // Clean dark slate-grey upper roof / radiator hood rim
+  ctx.fillStyle = '#32373e';
   ctx.fillRect(0, 0, 2048, 92);
 
-  // Warm cream central side band (around middle height)
-  ctx.fillStyle = '#f3ead6';
-  ctx.fillRect(0, 178, 2048, 114);
+  // Warm cream central side band
+  ctx.fillStyle = '#f8f0df';
+  ctx.fillRect(0, 176, 2048, 118);
 
-  // Thin dark maroon-black pinstripes bordering the cream band and upper transition
-  ctx.fillStyle = '#291114';
-  ctx.fillRect(0, 168, 2048, 12);
-  ctx.fillRect(0, 290, 2048, 14);
+  // Thin crisp dark maroon pinstripes
+  ctx.fillStyle = '#360d12';
+  ctx.fillRect(0, 166, 2048, 12);
+  ctx.fillRect(0, 292, 2048, 14);
   ctx.fillRect(0, 90, 2048, 8);
 
-  // Subtle metallic panel vertical seams & engine access doors
+  // Metallic engine access door seams
   for (let x = 80; x < 2000; x += 112) {
-    ctx.strokeStyle = 'rgba(22, 16, 14, 0.34)';
+    ctx.strokeStyle = 'rgba(22, 16, 14, 0.28)';
     ctx.lineWidth = 3;
     ctx.beginPath();
     ctx.moveTo(x, 96);
     ctx.lineTo(x, 504);
     ctx.stroke();
 
-    // Subtle highlight next to seam
-    ctx.strokeStyle = 'rgba(255, 240, 220, 0.14)';
+    ctx.strokeStyle = 'rgba(255, 250, 240, 0.18)';
     ctx.lineWidth = 2;
     ctx.beginPath();
     ctx.moveTo(x + 3, 96);
     ctx.lineTo(x + 3, 504);
     ctx.stroke();
 
-    // Door latch detail
-    ctx.fillStyle = '#25282c';
+    ctx.fillStyle = '#25292e';
     ctx.fillRect(x + 14, 340, 10, 26);
   }
 
-  // Dark louvered radiator air-intake grilles (near both ends of hood, matching reference)
+  // Louvered radiator intake grilles
   const drawLouverPanel = (px: number, py: number, pw: number, ph: number) => {
-    ctx.fillStyle = '#1c1f23';
+    ctx.fillStyle = '#1e2227';
     ctx.fillRect(px, py, pw, ph);
-    ctx.strokeStyle = '#3c4148';
+    ctx.strokeStyle = '#444a52';
     ctx.lineWidth = 3;
     ctx.strokeRect(px, py, pw, ph);
     for (let ly = py + 8; ly < py + ph - 6; ly += 9) {
-      ctx.fillStyle = '#0e1012';
+      ctx.fillStyle = '#101215';
       ctx.fillRect(px + 6, ly, pw - 12, 4);
-      ctx.fillStyle = '#474c54';
+      ctx.fillStyle = '#4f565f';
       ctx.fillRect(px + 6, ly + 4, pw - 12, 2);
     }
   };
-  drawLouverPanel(110, 104, 240, 62);
+  drawLouverPanel(110, 104, 240, 60);
   drawLouverPanel(370, 184, 150, 100);
-  drawLouverPanel(1698, 104, 240, 62);
+  drawLouverPanel(1698, 104, 240, 60);
   drawLouverPanel(1528, 184, 150, 100);
 
-  // Crisp "INDIAN RAILWAYS" lettering along the central cream band
-  ctx.fillStyle = '#241214';
+  // Crisp "INDIAN RAILWAYS" lettering
+  ctx.fillStyle = '#2b0d11';
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
   ctx.font = '900 72px "Helvetica Neue", Arial, sans-serif';
   ctx.fillText('INDIAN RAILWAYS', 1024, 236);
 
-  // Subtle lower road grime + upper exhaust soot weathering
-  const topSoot = ctx.createLinearGradient(0, 0, 0, 165);
-  topSoot.addColorStop(0, 'rgba(12, 13, 15, 0.55)');
-  topSoot.addColorStop(0.55, 'rgba(18, 18, 20, 0.22)');
+  // Light realistic soot near exhaust top & subtle bottom shadow
+  const topSoot = ctx.createLinearGradient(0, 0, 0, 130);
+  topSoot.addColorStop(0, 'rgba(18, 20, 24, 0.32)');
   topSoot.addColorStop(1, 'rgba(0, 0, 0, 0)');
   ctx.fillStyle = topSoot;
-  ctx.fillRect(0, 0, 2048, 165);
+  ctx.fillRect(0, 0, 2048, 130);
 
-  const bottomGrime = ctx.createLinearGradient(0, 380, 0, 512);
+  const bottomGrime = ctx.createLinearGradient(0, 420, 0, 512);
   bottomGrime.addColorStop(0, 'rgba(0, 0, 0, 0)');
-  bottomGrime.addColorStop(1, 'rgba(32, 22, 16, 0.48)');
+  bottomGrime.addColorStop(1, 'rgba(30, 18, 12, 0.25)');
   ctx.fillStyle = bottomGrime;
-  ctx.fillRect(0, 380, 2048, 132);
+  ctx.fillRect(0, 420, 2048, 92);
 
   const tex = finalizeTexture(canvas, 1, 1, true);
   tex.wrapS = THREE.ClampToEdgeWrapping;
@@ -354,49 +392,36 @@ export function createWDP4DHoodSideTexture(): THREE.CanvasTexture {
   return tex;
 }
 
-/**
- * Cab side texture in ERS Orange & Cream with "40103", "WDP-4D", "ERS" & IR emblem.
- */
 export function createWDP4DCabSideTexture(): THREE.CanvasTexture {
   const [canvas, ctx] = makeCanvas(512, 512);
 
   // Warm cream upper cab
-  ctx.fillStyle = '#f3ead6';
-  ctx.fillRect(0, 0, 512, 278);
+  ctx.fillStyle = '#f8f0df';
+  ctx.fillRect(0, 0, 512, 276);
 
   // Vibrant saffron-orange lower cab
-  ctx.fillStyle = '#e25614';
-  ctx.fillRect(0, 278, 512, 234);
+  ctx.fillStyle = '#ff621a';
+  ctx.fillRect(0, 276, 512, 236);
 
-  // Maroon-black dividing pinstripe
-  ctx.fillStyle = '#291114';
-  ctx.fillRect(0, 268, 512, 16);
+  // Dark maroon pinstripe
+  ctx.fillStyle = '#360d12';
+  ctx.fillRect(0, 266, 512, 16);
 
-  // Panel seams
-  ctx.strokeStyle = 'rgba(25, 18, 16, 0.35)';
+  ctx.strokeStyle = 'rgba(25, 18, 16, 0.28)';
   ctx.lineWidth = 3;
   ctx.strokeRect(20, 18, 472, 476);
 
-  // IR circular emblem
   drawIREmblem(ctx, 108, 344, 34);
 
-  // "ERS" shed code + road number "40103" + "WDP-4D"
-  ctx.fillStyle = '#fff8eb';
+  ctx.fillStyle = '#fffaf0';
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
   ctx.font = '900 58px "Arial Black", Arial, sans-serif';
   ctx.fillText('40103', 312, 346);
 
   ctx.font = 'bold 34px Arial, sans-serif';
-  ctx.fillStyle = '#f7ebd4';
+  ctx.fillStyle = '#fdf4e4';
   ctx.fillText('WDP-4D  ·  ERS', 284, 412);
-
-  // Weathering at bottom
-  const grime = ctx.createLinearGradient(0, 410, 0, 512);
-  grime.addColorStop(0, 'rgba(0,0,0,0)');
-  grime.addColorStop(1, 'rgba(30,20,15,0.45)');
-  ctx.fillStyle = grime;
-  ctx.fillRect(0, 410, 512, 102);
 
   const tex = finalizeTexture(canvas, 1, 1, true);
   tex.wrapS = THREE.ClampToEdgeWrapping;
@@ -404,26 +429,22 @@ export function createWDP4DCabSideTexture(): THREE.CanvasTexture {
   return tex;
 }
 
-/**
- * Front nose lower apron texture with "40103", "WDP-4D", and "ERS" in ERS Orange & Cream.
- */
 export function createWDP4DFrontNoseTexture(): THREE.CanvasTexture {
   const [canvas, ctx] = makeCanvas(512, 512);
 
-  // Saffron orange base
-  ctx.fillStyle = '#e25614';
+  // Vibrant Saffron-Orange nose
+  ctx.fillStyle = '#ff621a';
   ctx.fillRect(0, 0, 512, 512);
 
-  // Top cream band matching cab beltline
-  ctx.fillStyle = '#f3ead6';
+  // Top warm cream band
+  ctx.fillStyle = '#f8f0df';
   ctx.fillRect(0, 0, 512, 118);
 
-  // Thin dark maroon-black pinstripe
-  ctx.fillStyle = '#291114';
+  // Dark maroon pinstripe
+  ctx.fillStyle = '#360d12';
   ctx.fillRect(0, 112, 512, 18);
 
-  // Subtle vertical seam lines
-  ctx.strokeStyle = 'rgba(20, 14, 12, 0.28)';
+  ctx.strokeStyle = 'rgba(20, 14, 12, 0.24)';
   ctx.lineWidth = 3;
   ctx.beginPath();
   ctx.moveTo(148, 0);
@@ -432,8 +453,7 @@ export function createWDP4DFrontNoseTexture(): THREE.CanvasTexture {
   ctx.lineTo(364, 512);
   ctx.stroke();
 
-  // Crisp road number & class on front nose (matching reference photo placement!)
-  ctx.fillStyle = '#fff9ee';
+  ctx.fillStyle = '#fffaf0';
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
   ctx.font = '900 46px "Arial Black", Arial, sans-serif';
@@ -441,15 +461,147 @@ export function createWDP4DFrontNoseTexture(): THREE.CanvasTexture {
   ctx.fillText('WDP-4D', 368, 260);
 
   ctx.font = 'bold 34px Arial, sans-serif';
-  ctx.fillStyle = '#261114';
+  ctx.fillStyle = '#360d12';
   ctx.fillText('ERS', 256, 60);
 
-  // Subtle lower grime
-  const grime = ctx.createLinearGradient(0, 340, 0, 512);
-  grime.addColorStop(0, 'rgba(0,0,0,0)');
-  grime.addColorStop(1, 'rgba(25,18,14,0.48)');
-  ctx.fillStyle = grime;
-  ctx.fillRect(0, 340, 512, 172);
+  const tex = finalizeTexture(canvas, 1, 1, true);
+  tex.wrapS = THREE.ClampToEdgeWrapping;
+  tex.wrapT = THREE.ClampToEdgeWrapping;
+  return tex;
+}
+
+/**
+ * Classic Indian Railways LHB Express Coach side texture:
+ * Crimson red upper/lower panels, metallic silver-grey central window band,
+ * dark tinted passenger windows with silver trim, and "INDIAN RAILWAYS" header.
+ */
+export function createLHBCoachSideTexture(): THREE.CanvasTexture {
+  const [canvas, ctx] = makeCanvas(2048, 512);
+
+  // Classic LHB Crimson Red base
+  ctx.fillStyle = '#b91c22';
+  ctx.fillRect(0, 0, 2048, 512);
+
+  // Metallic silver-grey window band
+  ctx.fillStyle = '#cbd2d9';
+  ctx.fillRect(0, 142, 2048, 174);
+
+  // Thin dark metallic trim stripes bordering the window band
+  ctx.fillStyle = '#2c3138';
+  ctx.fillRect(0, 134, 2048, 10);
+  ctx.fillRect(0, 314, 2048, 10);
+
+  // Cream/gold lower coach pinstripe
+  ctx.fillStyle = '#f3e7ce';
+  ctx.fillRect(0, 412, 2048, 12);
+
+  // End boarding doors
+  for (const dx of [34, 1918]) {
+    ctx.fillStyle = '#92151a';
+    ctx.fillRect(dx, 92, 96, 396);
+    ctx.strokeStyle = '#3b0b0e';
+    ctx.lineWidth = 4;
+    ctx.strokeRect(dx, 92, 96, 396);
+
+    // Door window
+    ctx.fillStyle = '#13222e';
+    ctx.fillRect(dx + 22, 162, 52, 118);
+    ctx.strokeStyle = '#dce2e8';
+    ctx.lineWidth = 3;
+    ctx.strokeRect(dx + 22, 162, 52, 118);
+  }
+
+  // Row of 10 LHB tinted passenger windows
+  const startX = 186;
+  const stepX = 170;
+  for (let i = 0; i < 10; i++) {
+    const wx = startX + i * stepX;
+    // Aluminum frame
+    ctx.fillStyle = '#e5e9ee';
+    ctx.fillRect(wx - 4, 158, 138, 134);
+
+    // Dark tinted glass with subtle sky reflection
+    const wGrad = ctx.createLinearGradient(wx, 162, wx, 288);
+    wGrad.addColorStop(0, '#1e3545');
+    wGrad.addColorStop(0.45, '#101d28');
+    wGrad.addColorStop(1, '#091118');
+    ctx.fillStyle = wGrad;
+    ctx.fillRect(wx, 162, 130, 126);
+
+    // Emergency window subtle red border on 2 windows
+    if (i === 2 || i === 7) {
+      ctx.strokeStyle = '#ef4444';
+      ctx.lineWidth = 4;
+      ctx.strokeRect(wx + 2, 164, 126, 122);
+    }
+  }
+
+  // Crisp white "INDIAN RAILWAYS" above windows
+  ctx.fillStyle = '#faf8f2';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.font = '900 44px "Helvetica Neue", Arial, sans-serif';
+  ctx.fillText('INDIAN RAILWAYS', 1024, 84);
+
+  // Subtle underbody dust gradient
+  const dust = ctx.createLinearGradient(0, 440, 0, 512);
+  dust.addColorStop(0, 'rgba(0,0,0,0)');
+  dust.addColorStop(1, 'rgba(20, 15, 12, 0.35)');
+  ctx.fillStyle = dust;
+  ctx.fillRect(0, 440, 2048, 72);
+
+  const tex = finalizeTexture(canvas, 1, 1, true);
+  tex.wrapS = THREE.ClampToEdgeWrapping;
+  tex.wrapT = THREE.ClampToEdgeWrapping;
+  return tex;
+}
+
+/**
+ * Iconic Indian Railways Last Vehicle (LV) rear coach bulkhead with large yellow "X" mark and "LV" board.
+ */
+export function createLHBRearXTexture(): THREE.CanvasTexture {
+  const [canvas, ctx] = makeCanvas(512, 512);
+
+  // LHB Crimson Red rear wall
+  ctx.fillStyle = '#b91c22';
+  ctx.fillRect(0, 0, 512, 512);
+
+  // Metallic silver window band wrapping around rear
+  ctx.fillStyle = '#cbd2d9';
+  ctx.fillRect(0, 142, 512, 174);
+
+  // Center vestibule door recess
+  ctx.fillStyle = '#25292e';
+  ctx.fillRect(190, 96, 132, 376);
+
+  // Large iconic bright yellow "X" across the rear coach end!
+  ctx.strokeStyle = '#facc15';
+  ctx.lineWidth = 44;
+  ctx.lineCap = 'butt';
+  ctx.beginPath();
+  ctx.moveTo(64, 108);
+  ctx.lineTo(448, 420);
+  ctx.moveTo(448, 108);
+  ctx.lineTo(64, 420);
+  ctx.stroke();
+
+  // Subtle black outline around the yellow X for crisp contrast
+  ctx.strokeStyle = 'rgba(20, 20, 20, 0.45)';
+  ctx.lineWidth = 4;
+  ctx.strokeRect(18, 18, 476, 476);
+
+  // Yellow & Black "LV" (Last Vehicle) board on bottom right
+  ctx.fillStyle = '#facc15';
+  ctx.fillRect(352, 384, 114, 72);
+  ctx.strokeStyle = '#141414';
+  ctx.lineWidth = 6;
+  ctx.strokeRect(352, 384, 114, 72);
+
+  ctx.fillStyle = '#141414';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.font = '900 44px "Arial Black", Arial, sans-serif';
+  ctx.fillText('LV', 409, 422);
 
   const tex = finalizeTexture(canvas, 1, 1, true);
   tex.wrapS = THREE.ClampToEdgeWrapping;
@@ -460,8 +612,8 @@ export function createWDP4DFrontNoseTexture(): THREE.CanvasTexture {
 export function createSmokeParticleTexture(): THREE.CanvasTexture {
   const [canvas, ctx] = makeCanvas(128, 128);
   const grad = ctx.createRadialGradient(64, 64, 6, 64, 64, 60);
-  grad.addColorStop(0, 'rgba(42, 42, 45, 0.92)');
-  grad.addColorStop(0.45, 'rgba(54, 54, 58, 0.55)');
+  grad.addColorStop(0, 'rgba(32, 32, 35, 0.95)');
+  grad.addColorStop(0.45, 'rgba(46, 46, 50, 0.62)');
   grad.addColorStop(1, 'rgba(60, 60, 64, 0)');
   ctx.fillStyle = grad;
   ctx.fillRect(0, 0, 128, 128);

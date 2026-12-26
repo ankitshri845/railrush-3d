@@ -1,12 +1,14 @@
 import * as THREE from 'three';
 import { WDP4D } from '../train/WDP4D';
+import { TrackSpline } from '../world/TrackSpline';
 
-export type CameraMode = 'chase' | 'cab';
+export type CameraMode = 'chase' | 'cab' | 'flyby';
 
 /**
- * Dual-mode camera controller:
- * - Smooth Chase Cam: damped behind/above locomotive with touch-drag orbit support
+ * 3-mode Camera Controller:
+ * - Smooth Chase Cam: elevated & pulled back to frame WDP-4D + curving LHB coaches clearly
  * - Driver Cab Cam: inside lead cab looking through protective windshield grille with suspension bob
+ * - Scenic Side/Flyby Cam: dynamic trackside camera watching the entire rake thunder past
  */
 export class CameraController {
   public mode: CameraMode = 'chase';
@@ -15,12 +17,16 @@ export class CameraController {
   private readonly smoothLook = new THREE.Vector3();
   private initialized = false;
 
-  // Touch/mouse orbit offset for Chase Cam (and subtle head-turn in Cab Cam)
-  private orbitYaw = 0.24;
-  private orbitPitch = 0.14;
+  private orbitYaw = 0.36;
+  private orbitPitch = 0.21;
   private dragging = false;
   private lastPointerX = 0;
   private lastPointerY = 0;
+
+  // Flyby state
+  private flybyAnchorS = -999;
+  private flybySide = 1;
+  private readonly flybyCamPos = new THREE.Vector3();
 
   private readonly tmpPos = new THREE.Vector3();
   private readonly tmpLook = new THREE.Vector3();
@@ -44,8 +50,8 @@ export class CameraController {
 
       if (this.mode === 'chase') {
         this.orbitYaw -= dx * 0.0055;
-        this.orbitPitch = Math.max(-0.08, Math.min(0.62, this.orbitPitch + dy * 0.004));
-      } else {
+        this.orbitPitch = Math.max(-0.04, Math.min(0.65, this.orbitPitch + dy * 0.004));
+      } else if (this.mode === 'cab') {
         this.orbitYaw = Math.max(-0.65, Math.min(0.65, this.orbitYaw - dx * 0.003));
         this.orbitPitch = Math.max(-0.25, Math.min(0.25, this.orbitPitch + dy * 0.003));
       }
@@ -59,13 +65,17 @@ export class CameraController {
   }
 
   public toggleMode(): CameraMode {
-    this.mode = this.mode === 'chase' ? 'cab' : 'chase';
-    if (this.mode === 'cab') {
+    if (this.mode === 'chase') {
+      this.mode = 'cab';
       this.orbitYaw = 0;
       this.orbitPitch = 0;
+    } else if (this.mode === 'cab') {
+      this.mode = 'flyby';
+      this.flybyAnchorS = -999;
     } else {
-      this.orbitYaw = 0.24;
-      this.orbitPitch = 0.14;
+      this.mode = 'chase';
+      this.orbitYaw = 0.36;
+      this.orbitPitch = 0.21;
     }
     this.initialized = false;
     return this.mode;
@@ -73,14 +83,24 @@ export class CameraController {
 
   public resetView(): void {
     this.initialized = false;
-    this.orbitYaw = this.mode === 'chase' ? 0.24 : 0;
-    this.orbitPitch = this.mode === 'chase' ? 0.14 : 0;
+    this.flybyAnchorS = -999;
+    if (this.mode === 'chase') {
+      this.orbitYaw = 0.36;
+      this.orbitPitch = 0.21;
+    } else if (this.mode === 'cab') {
+      this.orbitYaw = 0;
+      this.orbitPitch = 0;
+    }
   }
 
-  public update(camera: THREE.PerspectiveCamera, loco: WDP4D, dt: number): void {
+  public update(
+    camera: THREE.PerspectiveCamera,
+    loco: WDP4D,
+    spline: TrackSpline,
+    trainS: number,
+    dt: number
+  ): void {
     if (this.mode === 'cab') {
-      // Driver Cab Cam mounted inside Cab 1 behind twin slanted windshields
-      // Inherits bodyGroup's suspension bob, lateral sway, pitch, and curve roll!
       this.tmpPos.set(-0.62, 3.04, 9.52);
       loco.bodyGroup.localToWorld(this.tmpPos);
 
@@ -92,7 +112,6 @@ export class CameraController {
       );
       loco.bodyGroup.localToWorld(this.tmpLook);
 
-      // Derive upright + subtle roll from locomotive bodyGroup without Euler gimbal flip
       const bodyQuat = new THREE.Quaternion();
       loco.bodyGroup.getWorldQuaternion(bodyQuat);
       const cabUp = new THREE.Vector3(0, 1, 0).applyQuaternion(bodyQuat).normalize();
@@ -103,12 +122,47 @@ export class CameraController {
       return;
     }
 
-    // Smooth Chase Cam
+    if (this.mode === 'flyby') {
+      // Re-anchor scenic side camera ahead whenever train's 6-coach rake has passed
+      if (
+        this.flybyAnchorS < 0 ||
+        trainS > this.flybyAnchorS + 165 ||
+        trainS < this.flybyAnchorS - 130
+      ) {
+        this.flybyAnchorS = trainS + 64;
+        this.flybySide *= -1;
+        const f = spline.sampleAt(this.flybyAnchorS);
+        this.flybyCamPos
+          .copy(f.position)
+          .addScaledVector(f.right, this.flybySide * 13.5)
+          .addScaledVector(f.up, 3.8);
+      }
+
+      this.tmpLook.set(
+        loco.root.position.x,
+        loco.root.position.y + 2.2,
+        loco.root.position.z
+      );
+
+      if (!this.initialized) {
+        this.smoothLook.copy(this.tmpLook);
+        this.initialized = true;
+      } else {
+        this.smoothLook.lerp(this.tmpLook, 1 - Math.exp(-8 * dt));
+      }
+
+      camera.up.copy(this.tmpUp);
+      camera.position.copy(this.flybyCamPos);
+      camera.lookAt(this.smoothLook);
+      return;
+    }
+
+    // Elevated & pulled-back Smooth Chase Cam framing WDP-4D + curving LHB coaches cleanly
     this.tmpForward.set(0, 0, 1).applyQuaternion(loco.root.quaternion).normalize();
     const baseYaw = Math.atan2(this.tmpForward.x, this.tmpForward.z) + this.orbitYaw;
-    const dist = 17.8;
+    const dist = 24.5;
     const horizDist = dist * Math.cos(this.orbitPitch);
-    const height = 2.6 + dist * Math.sin(this.orbitPitch);
+    const height = 3.1 + dist * Math.sin(this.orbitPitch);
 
     this.tmpPos.set(
       loco.root.position.x - Math.sin(baseYaw) * horizDist,
@@ -116,10 +170,11 @@ export class CameraController {
       loco.root.position.z - Math.cos(baseYaw) * horizDist
     );
 
+    // Look slightly toward the center-rear of the locomotive so curving coaches fill the frame cleanly
     this.tmpLook.set(
-      loco.root.position.x + this.tmpForward.x * 4.5,
-      loco.root.position.y + 2.35,
-      loco.root.position.z + this.tmpForward.z * 4.5
+      loco.root.position.x - this.tmpForward.x * 3.5,
+      loco.root.position.y + 2.2,
+      loco.root.position.z - this.tmpForward.z * 3.5
     );
 
     if (!this.initialized) {
@@ -127,14 +182,13 @@ export class CameraController {
       this.smoothLook.copy(this.tmpLook);
       this.initialized = true;
     } else {
-      const posAlpha = 1 - Math.exp(-7.5 * dt);
-      const lookAlpha = 1 - Math.exp(-10.5 * dt);
+      const posAlpha = 1 - Math.exp(-7.2 * dt);
+      const lookAlpha = 1 - Math.exp(-10.0 * dt);
       this.smoothPos.lerp(this.tmpPos, posAlpha);
       this.smoothLook.lerp(this.tmpLook, lookAlpha);
     }
 
-    // Prevent camera from clipping under terrain
-    const minCamY = loco.root.position.y + 1.25;
+    const minCamY = loco.root.position.y + 1.4;
     if (this.smoothPos.y < minCamY) {
       this.smoothPos.y = minCamY;
     }

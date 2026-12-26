@@ -68,41 +68,41 @@ export class WDP4D {
     const frontNoseTex = createWDP4DFrontNoseTexture();
     const chevronTex = createChevronTexture();
 
-    // Realistic weathered PBR materials
+    // Vibrant weathered PBR materials (ERS Saffron-Orange, Warm Cream & Slate-Grey Roof)
     const orangeMat = new THREE.MeshStandardMaterial({
-      color: 0xe25614,
-      metalness: 0.34,
-      roughness: 0.44,
+      color: 0xff621a,
+      metalness: 0.28,
+      roughness: 0.4,
     });
     const creamMat = new THREE.MeshStandardMaterial({
-      color: 0xf2e8d4,
-      metalness: 0.24,
-      roughness: 0.46,
+      color: 0xf8f0df,
+      metalness: 0.2,
+      roughness: 0.42,
     });
     const darkRoofMat = new THREE.MeshStandardMaterial({
-      color: 0x2a2e33,
+      color: 0x32373e,
       metalness: 0.48,
-      roughness: 0.62,
+      roughness: 0.56,
     });
     const chassisMat = new THREE.MeshStandardMaterial({
       color: 0x222529,
       metalness: 0.58,
-      roughness: 0.56,
+      roughness: 0.54,
     });
     const bogieSteelMat = new THREE.MeshStandardMaterial({
       color: 0x2d3035,
       metalness: 0.64,
-      roughness: 0.52,
+      roughness: 0.5,
     });
     const wheelSteelMat = new THREE.MeshStandardMaterial({
-      color: 0x585d63,
-      metalness: 0.85,
-      roughness: 0.28,
+      color: 0x646a72,
+      metalness: 0.86,
+      roughness: 0.25,
     });
     const chromeMat = new THREE.MeshStandardMaterial({
-      color: 0xd0d5dc,
+      color: 0xd8dde4,
       metalness: 0.88,
-      roughness: 0.22,
+      roughness: 0.2,
     });
     const glassMat = new THREE.MeshStandardMaterial({
       color: 0x101c24,
@@ -118,23 +118,23 @@ export class WDP4D {
     });
     const hoodSideMat = new THREE.MeshStandardMaterial({
       map: sideHoodTex,
-      metalness: 0.34,
-      roughness: 0.46,
+      metalness: 0.28,
+      roughness: 0.42,
     });
     const cabSideMat = new THREE.MeshStandardMaterial({
       map: cabSideTex,
-      metalness: 0.32,
-      roughness: 0.45,
+      metalness: 0.26,
+      roughness: 0.42,
     });
     const frontNoseMat = new THREE.MeshStandardMaterial({
       map: frontNoseTex,
-      metalness: 0.34,
-      roughness: 0.46,
+      metalness: 0.28,
+      roughness: 0.42,
     });
     const chevronMat = new THREE.MeshStandardMaterial({
       map: chevronTex,
       metalness: 0.25,
-      roughness: 0.55,
+      roughness: 0.52,
     });
 
     this.buildUnderframe(chassisMat, bogieSteelMat);
@@ -565,6 +565,21 @@ export class WDP4D {
         cab.add(hl);
       }
 
+      if (isFront) {
+        const haloMat = new THREE.SpriteMaterial({
+          map: createSparkTexture(),
+          color: 0xfff5d4,
+          transparent: true,
+          opacity: 0.72,
+          blending: THREE.AdditiveBlending,
+          depthWrite: false,
+        });
+        const halo = new THREE.Sprite(haloMat);
+        halo.position.set(0, 2.48, 2.92);
+        halo.scale.set(1.4, 0.85, 1);
+        cab.add(halo);
+      }
+
       // Left & Right dual marker lamps (white on lead cab, red on tail cab)
       const markerGeo = new THREE.CylinderGeometry(0.065, 0.065, 0.06, 10);
       markerGeo.rotateX(Math.PI / 2);
@@ -768,8 +783,8 @@ export class WDP4D {
     this.exhaustWorldPos.copy(this.exhaustOrigin);
     this.bodyGroup.localToWorld(this.exhaustWorldPos);
 
-    // Emission rate scales from gentle idle wisps (notch 0) to thick plume (notch 8)
-    const rate = 2.5 + notch * 4.2;
+    // Emission rate & thickness scale strongly from idle wisps (notch 0) to thick plume (notch 8)
+    const rate = 2.0 + notch * 5.8;
     this.smokeAccum += dt * rate;
 
     while (this.smokeAccum >= 1) {
@@ -778,21 +793,21 @@ export class WDP4D {
       if (p) {
         p.active = true;
         p.age = 0;
-        p.maxAge = 1.4 + Math.random() * 1.0 + notch * 0.08;
-        p.baseScale = 0.42 + notch * 0.075;
+        p.maxAge = 1.3 + Math.random() * 1.1 + notch * 0.14;
+        p.baseScale = 0.44 + notch * 0.12;
         p.mesh.visible = true;
         p.mesh.position.copy(this.exhaustWorldPos);
-        p.mesh.position.x += (Math.random() - 0.5) * 0.14;
-        p.mesh.position.z += (Math.random() - 0.5) * 0.14;
+        p.mesh.position.x += (Math.random() - 0.5) * 0.16;
+        p.mesh.position.z += (Math.random() - 0.5) * 0.16;
 
-        const upBoost = 1.8 + notch * 0.45;
+        const upBoost = 1.7 + notch * 0.58;
         p.vel.set(
-          (Math.random() - 0.5) * 0.55,
-          upBoost + Math.random() * 0.5,
-          (Math.random() - 0.5) * 0.55
+          (Math.random() - 0.5) * 0.65,
+          upBoost + Math.random() * 0.55,
+          (Math.random() - 0.5) * 0.65
         );
 
-        const shade = Math.max(0.14, 0.38 - notch * 0.03);
+        const shade = Math.max(0.1, 0.36 - notch * 0.032);
         p.mesh.material.color.setRGB(shade, shade, shade * 1.04);
       }
     }
@@ -810,15 +825,14 @@ export class WDP4D {
       }
 
       const t = p.age / p.maxAge;
-      // Smoke slows horizontally against ambient air while rising & expanding
       p.mesh.position.addScaledVector(p.vel, dt);
       p.mesh.position.addScaledVector(forwardVec, -speedMs * 0.18 * dt);
       p.vel.y *= 1 - 0.45 * dt;
 
-      const scale = p.baseScale * (1 + t * 3.1);
+      const scale = p.baseScale * (1 + t * 3.4);
       p.mesh.scale.set(scale, scale, 1);
 
-      const peakAlpha = 0.14 + notch * 0.055;
+      const peakAlpha = Math.min(0.82, 0.16 + notch * 0.082);
       p.mesh.material.opacity = peakAlpha * Math.sin(Math.min(1, t) * Math.PI);
     }
   }

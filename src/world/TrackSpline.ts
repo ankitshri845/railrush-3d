@@ -10,120 +10,278 @@ export interface TrackFrame {
   slope: number;
 }
 
+export interface StationDef {
+  index: number;
+  s: number;
+  stopStartS: number;
+  stopEndS: number;
+  english: string;
+  hindi: string;
+  subtext: string;
+}
+
 export const TRACK_GAUGE = 1.676; // Indian Railways Broad Gauge (1676 mm)
 export const HALF_GAUGE = TRACK_GAUGE * 0.5;
 
-export const STATION_CENTER_S = 1800;
-export const STOP_ZONE_START_S = 1778;
-export const STOP_ZONE_END_S = 1822;
-export const STOP_ZONE_CENTER_S = (STOP_ZONE_START_S + STOP_ZONE_END_S) * 0.5;
+export const STATION_INTERVAL_M = 2000;
+export const FIRST_STATION_S = 1800;
+export const STOP_ZONE_HALF_LEN = 24;
 
-export const BRIDGE_START_S = 720;
-export const BRIDGE_END_S = 880;
+export const STATION_CYCLE: Array<{ english: string; hindi: string; code: string }> = [
+  { english: 'ITARSI JN', hindi: 'इटारसी जं.', code: 'ET · WCR' },
+  { english: 'HOSHANGABAD', hindi: 'होशंगाबाद', code: 'NDPM · WCR' },
+  { english: 'BHOPAL JN', hindi: 'भोपाल जं.', code: 'BPL · WCR' },
+  { english: 'VIDISHA', hindi: 'विदिशा', code: 'BHS · WCR' },
+  { english: 'BINA JN', hindi: 'बीना जं.', code: 'BINA · WCR' },
+  { english: 'JHANSI JN', hindi: 'झाँसी जं.', code: 'VGLJ · NCR' },
+  { english: 'GWALIOR JN', hindi: 'ग्वालियर जं.', code: 'GWL · NCR' },
+];
 
 const WORLD_UP = new THREE.Vector3(0, 1, 0);
+const WAYPOINT_STEP_M = 125;
+const SAMPLE_STEP_M = 0.5;
 
 /**
- * 2.5 km scenic broad-gauge spline track with smooth S-curves,
- * one gentle hill + viaduct bridge gradient, and a straight station at 1.8 km.
+ * Endless deterministic broad-gauge spline route with smooth curves,
+ * ghat/hill gradients, steel-truss river bridges, level crossings,
+ * and Indian Railways stations every ~2.0 km.
+ * Maintains a sliding window of arc-length samples so memory remains bounded.
  */
 export class TrackSpline {
-  public readonly curve: THREE.CatmullRomCurve3;
-  public readonly totalLength: number;
+  private readonly waypoints: THREE.Vector3[] = [];
+  private waypointHeadPos = new THREE.Vector3(0, 0, 0);
+  private waypointHeading = 0; // radians (0 = +Z)
+  private nextWaypointIdx = 0;
+
   private readonly frames: TrackFrame[] = [];
-  private readonly sampleStep: number = 0.5;
+  private baseFrameIndex = 0; // global frame index of frames[0]
+  private splineHeadS = 0;
+  private splineSegIdx = 0; // current waypoint segment index being sampled
 
   constructor() {
-    // Control points roughly spaced ~100-150 m apart, scaled cleanly to ~2,500 m total length
-    const rawPoints: THREE.Vector3[] = [
-      new THREE.Vector3(0, 0, 0),
-      new THREE.Vector3(0, 0, 130),
-      new THREE.Vector3(0, 0, 260),
-      // Gentle right curve + start of climb
-      new THREE.Vector3(16, 1.2, 390),
-      new THREE.Vector3(58, 3.6, 520),
-      new THREE.Vector3(110, 6.2, 645),
-      // Bridge approach & viaduct across river valley (crest ~7.5 m)
-      new THREE.Vector3(145, 7.5, 760),
-      new THREE.Vector3(165, 7.5, 890),
-      // Descent with sweeping S-curve (sharpest curve around s=1100-1320m)
-      new THREE.Vector3(168, 5.6, 1020),
-      new THREE.Vector3(122, 2.8, 1140),
-      new THREE.Vector3(54, 0.7, 1255),
-      new THREE.Vector3(24, 0.0, 1380),
-      // Smooth straighten-out into Itarsi Jn approach
-      new THREE.Vector3(38, 0, 1510),
-      new THREE.Vector3(60, 0, 1640),
-      // Straight flat section through Itarsi Jn station (1680 - 2100 m)
-      new THREE.Vector3(78, 0, 1770),
-      new THREE.Vector3(96, 0, 1900),
-      new THREE.Vector3(114, 0, 2030),
-      new THREE.Vector3(132, 0, 2160),
-      // Final gentle bend and run-off
-      new THREE.Vector3(146, 0, 2290),
-      new THREE.Vector3(154, 0, 2430),
-      new THREE.Vector3(158, 0, 2500),
-    ];
+    // Seed initial straight departure track (0..250m) so loco + 6 LHB coaches spawn cleanly
+    this.appendWaypoint(new THREE.Vector3(0, 0, -WAYPOINT_STEP_M));
+    this.appendWaypoint(new THREE.Vector3(0, 0, 0));
+    this.appendWaypoint(new THREE.Vector3(0, 0, WAYPOINT_STEP_M));
+    this.appendWaypoint(new THREE.Vector3(0, 0, WAYPOINT_STEP_M * 2));
+    this.waypointHeadPos.set(0, 0, WAYPOINT_STEP_M * 2);
+    this.nextWaypointIdx = 3;
+    this.splineSegIdx = 1; // segment between waypoint[1] (s=0) and waypoint[2]
 
-    const initialCurve = new THREE.CatmullRomCurve3(rawPoints, false, 'centripetal', 0.5);
-    const measuredLen = initialCurve.getLength();
-    const scaleFactor = 2500 / measuredLen;
-    const scaledPoints = rawPoints.map((p) =>
-      new THREE.Vector3(p.x * scaleFactor, p.y, p.z * scaleFactor)
-    );
-
-    this.curve = new THREE.CatmullRomCurve3(scaledPoints, false, 'centripetal', 0.5);
-    this.totalLength = this.curve.getLength();
-    this.buildLookupTable();
+    this.ensureWindow(220);
   }
 
-  private buildLookupTable(): void {
-    const count = Math.floor(this.totalLength / this.sampleStep) + 1;
-    const rawFrames: TrackFrame[] = [];
+  public reset(): void {
+    this.waypoints.length = 0;
+    this.frames.length = 0;
+    this.baseFrameIndex = 0;
+    this.splineHeadS = 0;
+    this.waypointHeading = 0;
 
-    for (let i = 0; i < count; i++) {
-      const s = Math.min(i * this.sampleStep, this.totalLength);
-      const u = s / this.totalLength;
-      const position = this.curve.getPointAt(u);
-      const tangent = this.curve.getTangentAt(u).normalize();
-      const right = new THREE.Vector3().crossVectors(WORLD_UP, tangent).normalize();
-      const up = new THREE.Vector3().crossVectors(tangent, right).normalize();
+    this.appendWaypoint(new THREE.Vector3(0, 0, -WAYPOINT_STEP_M));
+    this.appendWaypoint(new THREE.Vector3(0, 0, 0));
+    this.appendWaypoint(new THREE.Vector3(0, 0, WAYPOINT_STEP_M));
+    this.appendWaypoint(new THREE.Vector3(0, 0, WAYPOINT_STEP_M * 2));
+    this.waypointHeadPos.set(0, 0, WAYPOINT_STEP_M * 2);
+    this.nextWaypointIdx = 3;
+    this.splineSegIdx = 1;
 
-      rawFrames.push({
-        s,
-        position,
-        tangent,
-        right,
-        up,
-        curvature: 0,
-        slope: tangent.y,
-      });
+    this.ensureWindow(220);
+  }
+
+  private appendWaypoint(p: THREE.Vector3): void {
+    this.waypoints.push(p);
+  }
+
+  private generateNextWaypoint(): void {
+    const idx = this.nextWaypointIdx++;
+    const approxS = idx * WAYPOINT_STEP_M;
+
+    // Position within current 2.0 km route cycle
+    const cycleOffset = ((approxS - FIRST_STATION_S) % STATION_INTERVAL_M + STATION_INTERVAL_M) % STATION_INTERVAL_M;
+    // Near any station (within ±220 m of station center), enforce straight & flat track
+    const nearStation = cycleOffset < 220 || cycleOffset > STATION_INTERVAL_M - 220;
+
+    // Bridge zones sit around 700..900 m inside each 2km block
+    const blockLocal = approxS % STATION_INTERVAL_M;
+    const nearBridge = blockLocal >= 640 && blockLocal <= 940;
+
+    // Level crossing flat zone around 1250..1420 m inside each 2km block
+    const nearCrossing = blockLocal >= 1200 && blockLocal <= 1450;
+
+    let dHeading = 0;
+    let targetY = 0;
+
+    if (idx <= 2 || nearStation) {
+      dHeading = 0;
+      targetY = 0;
+    } else if (nearBridge) {
+      dHeading = Math.sin(idx * 0.7) * 0.04;
+      targetY = 7.6; // Elevated river viaduct crest
+    } else if (nearCrossing) {
+      dHeading = 0;
+      targetY = 0.0; // Flat road crossing
+    } else {
+      // Deterministic sweeping Indian ghat & countryside curves + gentle hills
+      const waveA = Math.sin(idx * 0.62 + 0.4);
+      const waveB = Math.cos(idx * 0.37 - 0.8);
+      dHeading = waveA * 0.24 + waveB * 0.12;
+      // Gentle hill/ghat elevation profile
+      const elevWave = Math.max(0, Math.sin((blockLocal / STATION_INTERVAL_M) * Math.PI * 1.15));
+      targetY = elevWave * 7.8;
     }
 
-    // Compute signed horizontal curvature kappa = (T_next - T_prev)_xz dot (-right) / (2 * ds)
-    // (positive curvature = curving toward world-right of travel direction)
-    const span = 8; // 4m half-window for smooth curvature without spline-knot spikes
-    for (let i = 0; i < rawFrames.length; i++) {
-      const iPrev = Math.max(0, i - span);
-      const iNext = Math.min(rawFrames.length - 1, i + span);
-      const ds = (iNext - iPrev) * this.sampleStep;
-      if (ds > 0.01) {
-        const dTx = rawFrames[iNext].tangent.x - rawFrames[iPrev].tangent.x;
-        const dTz = rawFrames[iNext].tangent.z - rawFrames[iPrev].tangent.z;
-        // Geometric right of forward motion is -right (since right = WORLD_UP x tangent = +X = port when facing +Z)
-        const signedDot = -(dTx * rawFrames[i].right.x + dTz * rawFrames[i].right.z);
-        rawFrames[i].curvature = signedDot / ds;
+    this.waypointHeading += dHeading;
+    const dx = Math.sin(this.waypointHeading) * WAYPOINT_STEP_M;
+    const dz = Math.cos(this.waypointHeading) * WAYPOINT_STEP_M;
+    const nextY = this.waypointHeadPos.y + (targetY - this.waypointHeadPos.y) * 0.45;
+
+    this.waypointHeadPos = new THREE.Vector3(
+      this.waypointHeadPos.x + dx,
+      nextY,
+      this.waypointHeadPos.z + dz
+    );
+    this.appendWaypoint(this.waypointHeadPos);
+  }
+
+  /**
+   * Catmull-Rom position & tangent helper between waypoints[seg] and waypoints[seg+1].
+   */
+  private evalCatmullRom(seg: number, t: number, outPos: THREE.Vector3): void {
+    const p0 = this.waypoints[seg - 1];
+    const p1 = this.waypoints[seg];
+    const p2 = this.waypoints[seg + 1];
+    const p3 = this.waypoints[seg + 2];
+
+    const t2 = t * t;
+    const t3 = t2 * t;
+
+    outPos.set(
+      0.5 *
+        (2 * p1.x +
+          (-p0.x + p2.x) * t +
+          (2 * p0.x - 5 * p1.x + 4 * p2.x - p3.x) * t2 +
+          (-p0.x + 3 * p1.x - 3 * p2.x + p3.x) * t3),
+      0.5 *
+        (2 * p1.y +
+          (-p0.y + p2.y) * t +
+          (2 * p0.y - 5 * p1.y + 4 * p2.y - p3.y) * t2 +
+          (-p0.y + 3 * p1.y - 3 * p2.y + p3.y) * t3),
+      0.5 *
+        (2 * p1.z +
+          (-p0.z + p2.z) * t +
+          (2 * p0.z - 5 * p1.z + 4 * p2.z - p3.z) * t2 +
+          (-p0.z + 3 * p1.z - 3 * p2.z + p3.z) * t3)
+    );
+  }
+
+  public ensureWindow(centerS: number): void {
+    const targetHeadS = centerS + 680;
+    const minTailS = Math.max(0, centerS - 480);
+
+    const posA = new THREE.Vector3();
+    const posB = new THREE.Vector3();
+    const segTemp = new THREE.Vector3();
+
+    while (this.splineHeadS < targetHeadS) {
+      while (this.splineSegIdx + 3 >= this.waypoints.length) {
+        this.generateNextWaypoint();
       }
-      this.frames.push(rawFrames[i]);
+
+      // Measure arc-length across segment splineSegIdx with 60 sub-steps and emit uniform 0.5 m frames
+      const subSteps = 60;
+      const segPts: THREE.Vector3[] = [];
+      const segArc: number[] = [0];
+      let totalSegLen = 0;
+
+      for (let i = 0; i <= subSteps; i++) {
+        const pt = new THREE.Vector3();
+        this.evalCatmullRom(this.splineSegIdx, i / subSteps, pt);
+        segPts.push(pt);
+        if (i > 0) {
+          totalSegLen += pt.distanceTo(segPts[i - 1]);
+          segArc.push(totalSegLen);
+        }
+      }
+
+      const segStartS = this.splineHeadS;
+      const segEndS = segStartS + totalSegLen;
+      let nextEmitIndex = this.baseFrameIndex + this.frames.length;
+      let nextEmitS = nextEmitIndex * SAMPLE_STEP_M;
+
+      while (nextEmitS <= segEndS) {
+        const localArc = Math.max(0, nextEmitS - segStartS);
+        // Binary/linear search in segArc
+        let k = 0;
+        while (k < subSteps - 1 && segArc[k + 1] < localArc) {
+          k++;
+        }
+        const span = Math.max(0.0001, segArc[k + 1] - segArc[k]);
+        const frac = (localArc - segArc[k]) / span;
+        posA.lerpVectors(segPts[k], segPts[k + 1], frac);
+
+        // Smooth local tangent using small offset
+        const tApprox = (k + frac) / subSteps;
+        const tPrev = Math.max(0, tApprox - 0.015);
+        const tNext = Math.min(1, tApprox + 0.015);
+        this.evalCatmullRom(this.splineSegIdx, tPrev, segTemp);
+        this.evalCatmullRom(this.splineSegIdx, tNext, posB);
+        const tangent = posB.clone().sub(segTemp).normalize();
+
+        const right = new THREE.Vector3().crossVectors(WORLD_UP, tangent).normalize();
+        const up = new THREE.Vector3().crossVectors(tangent, right).normalize();
+
+        this.frames.push({
+          s: nextEmitS,
+          position: posA.clone(),
+          tangent,
+          right,
+          up,
+          curvature: 0,
+          slope: tangent.y,
+        });
+
+        nextEmitIndex++;
+        nextEmitS = nextEmitIndex * SAMPLE_STEP_M;
+      }
+
+      this.splineHeadS = segEndS;
+      this.splineSegIdx++;
+    }
+
+    // Recompute smoothed curvature for newly added tail frames
+    const span = 8;
+    const startCalc = Math.max(0, this.frames.length - 450);
+    for (let i = startCalc; i < this.frames.length; i++) {
+      const iPrev = Math.max(0, i - span);
+      const iNext = Math.min(this.frames.length - 1, i + span);
+      const ds = (iNext - iPrev) * SAMPLE_STEP_M;
+      if (ds > 0.01) {
+        const dTx = this.frames[iNext].tangent.x - this.frames[iPrev].tangent.x;
+        const dTz = this.frames[iNext].tangent.z - this.frames[iPrev].tangent.z;
+        const signedDot = -(dTx * this.frames[i].right.x + dTz * this.frames[i].right.z);
+        this.frames[i].curvature = signedDot / ds;
+      }
+    }
+
+    // Prune old frames behind minTailS to keep RAM bounded forever
+    const minKeepGlobalIdx = Math.floor(minTailS / SAMPLE_STEP_M);
+    const dropCount = minKeepGlobalIdx - this.baseFrameIndex;
+    if (dropCount > 120) {
+      this.frames.splice(0, dropCount);
+      this.baseFrameIndex += dropCount;
     }
   }
 
   public sampleAt(s: number): TrackFrame {
-    const clampedS = Math.max(0, Math.min(this.totalLength, s));
-    const exactIdx = clampedS / this.sampleStep;
-    const i0 = Math.min(Math.floor(exactIdx), this.frames.length - 1);
+    const minS = this.baseFrameIndex * SAMPLE_STEP_M;
+    const maxS = (this.baseFrameIndex + this.frames.length - 1) * SAMPLE_STEP_M;
+    const clampedS = Math.max(minS, Math.min(maxS, s));
+
+    const exactGlobal = clampedS / SAMPLE_STEP_M - this.baseFrameIndex;
+    const i0 = Math.max(0, Math.min(Math.floor(exactGlobal), this.frames.length - 1));
     const i1 = Math.min(i0 + 1, this.frames.length - 1);
-    const alpha = exactIdx - i0;
+    const alpha = Math.max(0, Math.min(1, exactGlobal - i0));
 
     const f0 = this.frames[i0];
     const f1 = this.frames[i1];
@@ -144,15 +302,18 @@ export class TrackSpline {
     const tangent = f0.tangent.clone().lerp(f1.tangent, alpha).normalize();
     const right = new THREE.Vector3().crossVectors(WORLD_UP, tangent).normalize();
     const up = new THREE.Vector3().crossVectors(tangent, right).normalize();
-    const curvature = f0.curvature + (f1.curvature - f0.curvature) * alpha;
-    const slope = f0.slope + (f1.slope - f0.slope) * alpha;
 
-    return { s: clampedS, position, tangent, right, up, curvature, slope };
+    return {
+      s: clampedS,
+      position,
+      tangent,
+      right,
+      up,
+      curvature: f0.curvature + (f1.curvature - f0.curvature) * alpha,
+      slope: f0.slope + (f1.slope - f0.slope) * alpha,
+    };
   }
 
-  /**
-   * Writes interpolated frame into pre-allocated output vectors to avoid GC pressure per frame.
-   */
   public sampleInto(
     s: number,
     outPos: THREE.Vector3,
@@ -160,11 +321,14 @@ export class TrackSpline {
     outRight: THREE.Vector3,
     outUp: THREE.Vector3
   ): { curvature: number; slope: number } {
-    const clampedS = Math.max(0, Math.min(this.totalLength, s));
-    const exactIdx = clampedS / this.sampleStep;
-    const i0 = Math.min(Math.floor(exactIdx), this.frames.length - 1);
+    const minS = this.baseFrameIndex * SAMPLE_STEP_M;
+    const maxS = (this.baseFrameIndex + this.frames.length - 1) * SAMPLE_STEP_M;
+    const clampedS = Math.max(minS, Math.min(maxS, s));
+
+    const exactGlobal = clampedS / SAMPLE_STEP_M - this.baseFrameIndex;
+    const i0 = Math.max(0, Math.min(Math.floor(exactGlobal), this.frames.length - 1));
     const i1 = Math.min(i0 + 1, this.frames.length - 1);
-    const alpha = exactIdx - i0;
+    const alpha = Math.max(0, Math.min(1, exactGlobal - i0));
 
     const f0 = this.frames[i0];
     const f1 = this.frames[i1];
@@ -178,5 +342,47 @@ export class TrackSpline {
       curvature: f0.curvature + (f1.curvature - f0.curvature) * alpha,
       slope: f0.slope + (f1.slope - f0.slope) * alpha,
     };
+  }
+
+  public static getStationByIndex(index: number): StationDef {
+    const item = STATION_CYCLE[index % STATION_CYCLE.length];
+    const s = FIRST_STATION_S + index * STATION_INTERVAL_M;
+    return {
+      index,
+      s,
+      stopStartS: s - STOP_ZONE_HALF_LEN,
+      stopEndS: s + STOP_ZONE_HALF_LEN,
+      english: item.english,
+      hindi: item.hindi,
+      subtext: `ELEV 328m · ${item.code}`,
+    };
+  }
+
+  /**
+   * Returns deterministic river bridge span (if any) intersecting [sStart, sEnd].
+   */
+  public static getBridgeSpanInRange(
+    sStart: number,
+    sEnd: number
+  ): { startS: number; endS: number } | null {
+    const blockIdx = Math.floor((sStart + sEnd) * 0.5 / STATION_INTERVAL_M);
+    const bStart = blockIdx * STATION_INTERVAL_M + 720;
+    const bEnd = blockIdx * STATION_INTERVAL_M + 860;
+    if (bEnd >= sStart && bStart <= sEnd) {
+      return { startS: bStart, endS: bEnd };
+    }
+    return null;
+  }
+
+  /**
+   * Returns deterministic rural level crossing ("phatak") position if inside [sStart, sEnd].
+   */
+  public static getLevelCrossingInRange(sStart: number, sEnd: number): number | null {
+    const blockIdx = Math.floor((sStart + sEnd) * 0.5 / STATION_INTERVAL_M);
+    const crossS = blockIdx * STATION_INTERVAL_M + 1320;
+    if (crossS >= sStart + 16 && crossS <= sEnd - 16) {
+      return crossS;
+    }
+    return null;
   }
 }

@@ -5,20 +5,25 @@ export interface HUDCallbacks {
   onThrottleChange: (notch: number) => void;
   onBrakeHold: (held: boolean) => void;
   onEmergencyBrakeToggle: () => void;
+  onHornHold: (held: boolean) => void;
   onToggleCamera: () => void;
+  onToggleMute: () => boolean;
+  onToggleFullscreen: () => void;
+  onContinueRoute: () => void;
   onRestartRun: () => void;
 }
 
 /**
- * Clean, thumb-friendly Android Landscape HUD:
- * - Left: Vertical Throttle Notch Slider (0–8)
- * - Right: Brake hold button + E-BRAKE button + Camera toggle
- * - Top Center: Speed (km/h), Current Notch, Distance to Station, and Curve Overspeed warning
- * - Outcome modal on successful platform stop ("Stopped Successfully (Accuracy %)") + Restart Run
+ * Compact, responsive mobile HUD (Landscape & Portrait):
+ * - Top Center: Speed (km/h), Notch, Next Station countdown, Grade, Curve Overspeed alert
+ * - Top Right: Sound Mute & Fullscreen/Landscape buttons
+ * - Left: Compact Vertical Throttle Notch Slider (0–8)
+ * - Right Bottom: HORN hold, CAM (CHASE / CAB / FLYBY), BRAKE hold, E-BRAKE
  */
 export class HUD {
   private readonly speedEl: HTMLElement;
   private readonly notchEl: HTMLElement;
+  private readonly stationNameEl: HTMLElement;
   private readonly stationEl: HTMLElement;
   private readonly gradientEl: HTMLElement;
   private readonly overspeedEl: HTMLElement;
@@ -29,21 +34,25 @@ export class HUD {
   private readonly throttleBadge: HTMLElement;
   private readonly notchTicks: HTMLElement[] = [];
 
+  private readonly hornBtn: HTMLButtonElement;
   private readonly brakeBtn: HTMLButtonElement;
   private readonly eBrakeBtn: HTMLButtonElement;
   private readonly camBtn: HTMLButtonElement;
+  private readonly muteBtn: HTMLButtonElement;
+  private readonly fsBtn: HTMLButtonElement;
 
   private readonly bannerOverlay: HTMLElement;
   private readonly bannerTitle: HTMLElement;
-  private readonly bannerSubtitle: HTMLElement;
+  private readonly bannerStars: HTMLElement;
   private readonly bannerScore: HTMLElement;
+  private readonly bannerSubtitle: HTMLElement;
 
   private activeNotch = 0;
 
   constructor(container: HTMLElement, callbacks: HUDCallbacks) {
     container.innerHTML = `
       <div class="hud-layer">
-        <!-- Top Center Telemetry Pill -->
+        <!-- Top Center Compact Telemetry Pill -->
         <div class="hud-top-stack">
           <div class="telemetry-pill">
             <div class="tel-block">
@@ -55,13 +64,13 @@ export class HUD {
             </div>
             <div class="tel-divider"></div>
             <div class="tel-block">
-              <span class="tel-label">THROTTLE</span>
+              <span class="tel-label">NOTCH</span>
               <span id="hud-notch" class="tel-notch">IDLE</span>
             </div>
             <div class="tel-divider"></div>
             <div class="tel-block tel-station-block">
-              <span class="tel-label">ITARSI JN</span>
-              <span id="hud-station" class="tel-station">1.76 km</span>
+              <span id="hud-station-name" class="tel-label">ITARSI JN</span>
+              <span id="hud-station" class="tel-station">1.61 km</span>
             </div>
             <div class="tel-divider"></div>
             <div class="tel-block">
@@ -76,7 +85,17 @@ export class HUD {
           </div>
         </div>
 
-        <!-- Left Thumb: Vertical 0–8 Throttle Notch Slider -->
+        <!-- Top Right Utility Controls (Audio Mute + Fullscreen/Landscape) -->
+        <div class="hud-top-right">
+          <button id="btn-mute" class="util-btn" type="button" title="Toggle Audio">
+            <span id="mute-label">🔊 SFX</span>
+          </button>
+          <button id="btn-fs" class="util-btn" type="button" title="Fullscreen Landscape">
+            <span id="fs-label">⛶ FULL</span>
+          </button>
+        </div>
+
+        <!-- Left Thumb: Compact Vertical 0–8 Throttle Notch Slider -->
         <div class="hud-left-controls">
           <div class="throttle-panel">
             <div class="throttle-header">
@@ -93,12 +112,19 @@ export class HUD {
           </div>
         </div>
 
-        <!-- Right Thumb: Camera Toggle + Service Brake + E-Brake -->
+        <!-- Right Thumb: HORN + CAM + BRAKE + E-BRAKE -->
         <div class="hud-right-controls">
-          <button id="btn-cam" class="hud-btn cam-btn" type="button">
-            <span class="btn-sub">CAMERA</span>
-            <span class="btn-main" id="cam-label">CHASE</span>
-          </button>
+          <div class="right-top-row">
+            <button id="btn-horn" class="hud-btn horn-btn" type="button">
+              <span class="btn-main">HORN</span>
+              <span class="btn-sub">HOLD</span>
+            </button>
+
+            <button id="btn-cam" class="hud-btn cam-btn" type="button">
+              <span class="btn-sub">CAMERA</span>
+              <span class="btn-main" id="cam-label">CHASE</span>
+            </button>
+          </div>
 
           <button id="btn-brake" class="hud-btn brake-btn" type="button">
             <span class="btn-main">BRAKE</span>
@@ -111,14 +137,18 @@ export class HUD {
           </button>
         </div>
 
-        <!-- Station Stop / Outcome Overlay -->
+        <!-- Station Stop Banner -->
         <div id="hud-banner" class="banner-overlay hidden">
           <div class="banner-card">
-            <div class="banner-badge">WDP-4D #40103 · ERS</div>
+            <div class="banner-badge">WDP-4D #40103 · 6 LHB COACHES</div>
             <h2 id="banner-title" class="banner-title">Stopped Successfully</h2>
-            <p id="banner-score" class="banner-score">Accuracy: 96%</p>
-            <p id="banner-sub" class="banner-sub">Arrived safely in Itarsi Jn platform zone.</p>
-            <button id="btn-restart" class="restart-btn" type="button">Restart Run</button>
+            <div id="banner-stars" class="banner-stars">★★★</div>
+            <p id="banner-score" class="banner-score success">Accuracy: 96%</p>
+            <p id="banner-sub" class="banner-sub">Clean halt at ITARSI JN platform zone.</p>
+            <div class="banner-actions">
+              <button id="btn-continue" class="restart-btn" type="button">Continue Route →</button>
+              <button id="btn-restart" class="secondary-btn" type="button">Restart</button>
+            </div>
           </div>
         </div>
       </div>
@@ -126,6 +156,7 @@ export class HUD {
 
     this.speedEl = container.querySelector('#hud-speed')!;
     this.notchEl = container.querySelector('#hud-notch')!;
+    this.stationNameEl = container.querySelector('#hud-station-name')!;
     this.stationEl = container.querySelector('#hud-station')!;
     this.gradientEl = container.querySelector('#hud-grade')!;
     this.overspeedEl = container.querySelector('#hud-overspeed')!;
@@ -144,20 +175,26 @@ export class HUD {
       this.notchTicks.push(tick);
     }
 
+    this.hornBtn = container.querySelector('#btn-horn')!;
     this.brakeBtn = container.querySelector('#btn-brake')!;
     this.eBrakeBtn = container.querySelector('#btn-ebrake')!;
     this.camBtn = container.querySelector('#btn-cam')!;
+    this.muteBtn = container.querySelector('#btn-mute')!;
+    this.fsBtn = container.querySelector('#btn-fs')!;
 
     this.bannerOverlay = container.querySelector('#hud-banner')!;
     this.bannerTitle = container.querySelector('#banner-title')!;
+    this.bannerStars = container.querySelector('#banner-stars')!;
     this.bannerScore = container.querySelector('#banner-score')!;
     this.bannerSubtitle = container.querySelector('#banner-sub')!;
+
+    const continueBtn = container.querySelector('#btn-continue') as HTMLButtonElement;
     const restartBtn = container.querySelector('#btn-restart') as HTMLButtonElement;
 
-    // Vertical throttle drag with pointer capture for silky mobile thumb control
+    // Vertical throttle drag
     const updateThrottleFromPointer = (clientY: number) => {
       const rect = this.throttleTrack.getBoundingClientRect();
-      const pad = 16;
+      const pad = 14;
       const usableH = Math.max(1, rect.height - pad * 2);
       const rel = 1 - (clientY - (rect.top + pad)) / usableH;
       const clamped = Math.max(0, Math.min(1, rel));
@@ -189,7 +226,24 @@ export class HUD {
     this.throttleTrack.addEventListener('pointerup', endThrottle);
     this.throttleTrack.addEventListener('pointercancel', endThrottle);
 
-    // Service Brake Hold button
+    // Horn hold button
+    const releaseHorn = (e: Event) => {
+      e.preventDefault();
+      this.hornBtn.classList.remove('active');
+      callbacks.onHornHold(false);
+    };
+    this.hornBtn.addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      this.hornBtn.setPointerCapture(e.pointerId);
+      this.hornBtn.classList.add('active');
+      callbacks.onHornHold(true);
+    });
+    this.hornBtn.addEventListener('pointerup', releaseHorn);
+    this.hornBtn.addEventListener('pointercancel', releaseHorn);
+    this.hornBtn.addEventListener('lostpointercapture', releaseHorn);
+
+    // Service Brake hold button
     const releaseBrake = (e: Event) => {
       e.preventDefault();
       this.brakeBtn.classList.remove('active');
@@ -213,14 +267,31 @@ export class HUD {
       callbacks.onEmergencyBrakeToggle();
     });
 
-    // Camera toggle
+    // Camera toggle (CHASE -> CAB -> FLYBY)
     this.camBtn.addEventListener('pointerdown', (e) => {
       e.preventDefault();
       e.stopPropagation();
       callbacks.onToggleCamera();
     });
 
-    // Restart run
+    // Mute toggle
+    this.muteBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const muted = callbacks.onToggleMute();
+      this.setMuteUI(muted);
+    });
+
+    // Fullscreen / Landscape toggle
+    this.fsBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      callbacks.onToggleFullscreen();
+    });
+
+    continueBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      callbacks.onContinueRoute();
+    });
+
     restartBtn.addEventListener('click', (e) => {
       e.stopPropagation();
       callbacks.onRestartRun();
@@ -233,11 +304,10 @@ export class HUD {
     this.activeNotch = notch;
     const pct = (notch / 8) * 100;
     this.throttleFill.style.height = `${pct}%`;
-    this.throttleThumb.style.bottom = `calc(${pct}% - 18px)`;
+    this.throttleThumb.style.bottom = `calc(${pct}% - 15px)`;
     this.throttleBadge.textContent = String(notch);
     this.throttleTrack.setAttribute('aria-valuenow', String(notch));
 
-    // notchTicks[0] is N8, notchTicks[8] is N0
     for (let i = 0; i < this.notchTicks.length; i++) {
       const tickNotch = 8 - i;
       this.notchTicks[i].classList.toggle('lit', tickNotch <= notch && notch > 0);
@@ -248,7 +318,22 @@ export class HUD {
   public setCameraLabel(mode: CameraMode): void {
     const el = this.camBtn.querySelector('#cam-label');
     if (el) {
-      el.textContent = mode === 'chase' ? 'CHASE' : 'CAB';
+      el.textContent = mode === 'chase' ? 'CHASE' : mode === 'cab' ? 'CAB' : 'FLYBY';
+    }
+  }
+
+  public setMuteUI(muted: boolean): void {
+    const el = this.muteBtn.querySelector('#mute-label');
+    if (el) {
+      el.textContent = muted ? '🔇 MUTE' : '🔊 SFX';
+    }
+    this.muteBtn.classList.toggle('muted', muted);
+  }
+
+  public setFullscreenUI(isFullscreen: boolean): void {
+    const el = this.fsBtn.querySelector('#fs-label');
+    if (el) {
+      el.textContent = isFullscreen ? '✕ EXIT' : '⛶ FULL';
     }
   }
 
@@ -256,17 +341,17 @@ export class HUD {
     this.speedEl.textContent = String(Math.round(t.speedKmh));
     this.notchEl.textContent = t.throttleNotch === 0 ? 'IDLE' : `N${t.throttleNotch}`;
     this.notchEl.classList.toggle('active-power', t.throttleNotch > 0);
+    this.stationNameEl.textContent = t.stationName;
 
     if (t.throttleNotch !== this.activeNotch) {
       this.setThrottleUI(t.throttleNotch);
     }
 
-    // Distance to station countdown
     if (t.inStopZone) {
       this.stationEl.textContent = 'IN ZONE';
       this.stationEl.className = 'tel-station in-zone';
-    } else if (t.distanceToStationM < -22) {
-      this.stationEl.textContent = `PASSED +${Math.abs(Math.round(t.distanceToStationM))} m`;
+    } else if (t.distanceToStationM < -24) {
+      this.stationEl.textContent = `+${Math.abs(Math.round(t.distanceToStationM))} m`;
       this.stationEl.className = 'tel-station passed';
     } else if (t.distanceToStationM >= 1000) {
       this.stationEl.textContent = `${(t.distanceToStationM / 1000).toFixed(2)} km`;
@@ -274,14 +359,12 @@ export class HUD {
     } else {
       this.stationEl.textContent = `${Math.max(0, Math.round(t.distanceToStationM))} m`;
       this.stationEl.className =
-        t.distanceToStationM < 300 ? 'tel-station approaching' : 'tel-station';
+        t.distanceToStationM < 320 ? 'tel-station approaching' : 'tel-station';
     }
 
-    // Slope indicator
     const g = t.slopePercent;
     this.gradientEl.textContent = `${g > 0.05 ? '+' : ''}${g.toFixed(1)}%`;
 
-    // Curve Overspeed Warning
     if (t.isCurveOverspeed) {
       this.overspeedEl.classList.remove('hidden');
       const alertText = this.overspeedEl.querySelector('#hud-overspeed-text');
@@ -292,32 +375,19 @@ export class HUD {
       this.overspeedEl.classList.add('hidden');
     }
 
-    // Emergency brake button visual state
     this.eBrakeBtn.classList.toggle('engaged', t.emergencyBrakeActive);
     const eSub = this.eBrakeBtn.querySelector('#ebrake-sub');
     if (eSub) {
       eSub.textContent = t.emergencyBrakeActive ? 'ENGAGED' : 'EMERGENCY';
     }
 
-    // Outcome overlay banner
     if (t.outcome === 'stopped_success') {
       this.bannerOverlay.classList.remove('hidden');
       this.bannerTitle.textContent = `Stopped Successfully (${t.stopAccuracyPct}%)`;
-      this.bannerScore.textContent = `Accuracy: ${t.stopAccuracyPct}%`;
+      this.bannerStars.textContent = '★'.repeat(t.stopStars) + '☆'.repeat(3 - t.stopStars);
+      this.bannerScore.textContent = `Accuracy: ${t.stopAccuracyPct}% · Stops: ${t.stationsStoppedCount}`;
       this.bannerScore.className = 'banner-score success';
-      this.bannerSubtitle.textContent = 'Clean halt inside the Itarsi Jn green stopping zone.';
-    } else if (t.outcome === 'overshot') {
-      this.bannerOverlay.classList.remove('hidden');
-      this.bannerTitle.textContent = 'Overshot Itarsi Jn';
-      this.bannerScore.textContent = 'Missed Platform Zone';
-      this.bannerScore.className = 'banner-score warn';
-      this.bannerSubtitle.textContent = 'Apply Service Brake earlier on approach to 1.8 km.';
-    } else if (t.outcome === 'end_buffer') {
-      this.bannerOverlay.classList.remove('hidden');
-      this.bannerTitle.textContent = 'Reached End of Line';
-      this.bannerScore.textContent = 'Buffer Stop at 2.5 km';
-      this.bannerScore.className = 'banner-score warn';
-      this.bannerSubtitle.textContent = 'Restart run to try stopping at Itarsi Jn (1.8 km).';
+      this.bannerSubtitle.textContent = `Arrived cleanly at ${t.stationName}. Throttle up or tap Continue for the next station.`;
     } else {
       this.bannerOverlay.classList.add('hidden');
     }
