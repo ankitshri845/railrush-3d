@@ -5,7 +5,7 @@ import { TrainTelemetry } from '../physics/TrainPhysics';
  * - EMD 710 diesel prime-mover chug + rising turbocharger whine (scales with Notch 0–8)
  * - Speed-reactive broad-gauge rail-joint "tak-tak... tak-tak" clack
  * - Authentic Indian Railways dual-tone air horn
- * - Pneumatic air-brake hiss & metallic wheel-flange screech
+ * - Pneumatic air-brake hiss, wheel-flange screech, Monsoon rain ambiance, and derailment crash
  */
 export class SoundEngine {
   private ctx: AudioContext | null = null;
@@ -25,11 +25,13 @@ export class SoundEngine {
   private turboOsc: OscillatorNode | null = null;
   private turboGain: GainNode | null = null;
 
-  // Brake hiss & screech nodes
+  // Brake hiss, screech & rain ambiance nodes
   private noiseBuffer: AudioBuffer | null = null;
   private brakeHissGain: GainNode | null = null;
   private screechGain: GainNode | null = null;
   private screechOsc: OscillatorNode | null = null;
+  private rainGain: GainNode | null = null;
+  private isRainActive = false;
 
   // Dual-tone horn nodes
   private hornOscA: OscillatorNode | null = null;
@@ -51,7 +53,7 @@ export class SoundEngine {
 
       this.noiseBuffer = this.createNoiseBuffer(this.ctx);
       this.setupDieselEngine(this.ctx);
-      this.setupBrakes(this.ctx);
+      this.setupBrakesAndRain(this.ctx);
       this.setupHorn(this.ctx);
 
       this.initialized = true;
@@ -68,6 +70,13 @@ export class SoundEngine {
       this.masterGain.gain.setTargetAtTime(this.muted ? 0 : 0.78, this.ctx.currentTime, 0.04);
     }
     return this.muted;
+  }
+
+  public setRainAmbient(active: boolean): void {
+    this.isRainActive = active;
+    if (this.ctx && this.rainGain) {
+      this.rainGain.gain.setTargetAtTime(active ? 0.11 : 0, this.ctx.currentTime, 0.25);
+    }
   }
 
   private createNoiseBuffer(ctx: AudioContext): AudioBuffer {
@@ -97,7 +106,6 @@ export class SoundEngine {
     this.dieselOscB.type = 'triangle';
     this.dieselOscB.frequency.value = 68;
 
-    // LFO modulating diesel filter cutoff / gain for authentic EMD rhythmic chug
     this.dieselChugLfo = ctx.createOscillator();
     this.dieselChugLfo.type = 'sine';
     this.dieselChugLfo.frequency.value = 5.2;
@@ -117,7 +125,6 @@ export class SoundEngine {
     this.dieselOscB.start();
     this.dieselChugLfo.start();
 
-    // Turbocharger whine
     this.turboOsc = ctx.createOscillator();
     this.turboOsc.type = 'sine';
     this.turboOsc.frequency.value = 520;
@@ -130,7 +137,7 @@ export class SoundEngine {
     this.turboOsc.start();
   }
 
-  private setupBrakes(ctx: AudioContext): void {
+  private setupBrakesAndRain(ctx: AudioContext): void {
     if (!this.noiseBuffer) return;
 
     const hissSrc = ctx.createBufferSource();
@@ -167,10 +174,26 @@ export class SoundEngine {
     screechBand.connect(this.screechGain);
     this.screechGain.connect(this.masterGain!);
     this.screechOsc.start();
+
+    // Monsoon rain background wash
+    const rainSrc = ctx.createBufferSource();
+    rainSrc.buffer = this.noiseBuffer;
+    rainSrc.loop = true;
+
+    const rainFilter = ctx.createBiquadFilter();
+    rainFilter.type = 'lowpass';
+    rainFilter.frequency.value = 1650;
+
+    this.rainGain = ctx.createGain();
+    this.rainGain.gain.value = this.isRainActive ? 0.11 : 0;
+
+    rainSrc.connect(rainFilter);
+    rainFilter.connect(this.rainGain);
+    this.rainGain.connect(this.masterGain!);
+    rainSrc.start();
   }
 
   private setupHorn(ctx: AudioContext): void {
-    // Classic Indian Railways WDP-4D dual-tone air horn (~311 Hz D#4 + ~392 Hz G4)
     const hornFilter = ctx.createBiquadFilter();
     hornFilter.type = 'bandpass';
     hornFilter.frequency.value = 780;
@@ -209,6 +232,44 @@ export class SoundEngine {
     }
   }
 
+  public triggerCrash(): void {
+    if (!this.ctx || !this.masterGain || !this.noiseBuffer || this.muted) return;
+    const now = this.ctx.currentTime;
+
+    // Heavy low impact boom
+    const boomOsc = this.ctx.createOscillator();
+    boomOsc.type = 'triangle';
+    boomOsc.frequency.setValueAtTime(115, now);
+    boomOsc.frequency.exponentialRampToValueAtTime(24, now + 0.75);
+
+    const boomGain = this.ctx.createGain();
+    boomGain.gain.setValueAtTime(0.65, now);
+    boomGain.gain.exponentialRampToValueAtTime(0.001, now + 0.9);
+    boomOsc.connect(boomGain);
+    boomGain.connect(this.masterGain);
+    boomOsc.start(now);
+    boomOsc.stop(now + 0.95);
+
+    // Metallic crunch noise burst
+    const crunchSrc = this.ctx.createBufferSource();
+    crunchSrc.buffer = this.noiseBuffer;
+
+    const bp = this.ctx.createBiquadFilter();
+    bp.type = 'bandpass';
+    bp.frequency.setValueAtTime(980, now);
+    bp.Q.value = 0.8;
+
+    const crunchGain = this.ctx.createGain();
+    crunchGain.gain.setValueAtTime(0.55, now);
+    crunchGain.gain.exponentialRampToValueAtTime(0.001, now + 1.45);
+
+    crunchSrc.connect(bp);
+    bp.connect(crunchGain);
+    crunchGain.connect(this.masterGain);
+    crunchSrc.start(now);
+    crunchSrc.stop(now + 1.5);
+  }
+
   private triggerTrackClack(speedMs: number): void {
     if (!this.ctx || !this.masterGain || !this.noiseBuffer || this.muted) return;
 
@@ -243,41 +304,47 @@ export class SoundEngine {
     if (!this.initialized || !this.ctx) return;
     const now = this.ctx.currentTime;
 
-    // 1. Scale diesel chug & turbo whine smoothly with throttle notch & engine load
-    const load = Math.max(t.engineLoad, t.throttleNotch / 10);
+    const isDerailed = t.outcome === 'derailed';
+    const load = isDerailed ? 0 : Math.max(t.engineLoad, t.throttleNotch / 10);
+
     if (this.dieselOscA && this.dieselOscB && this.dieselChugLfo && this.dieselFilter && this.dieselGain) {
       this.dieselOscA.frequency.setTargetAtTime(34 + load * 44, now, 0.12);
       this.dieselOscB.frequency.setTargetAtTime(68 + load * 88, now, 0.12);
       this.dieselChugLfo.frequency.setTargetAtTime(4.8 + load * 11.5, now, 0.15);
       this.dieselFilter.frequency.setTargetAtTime(145 + load * 390, now, 0.15);
-      this.dieselGain.gain.setTargetAtTime(0.14 + load * 0.18, now, 0.12);
+      this.dieselGain.gain.setTargetAtTime(isDerailed ? 0.04 : 0.14 + load * 0.18, now, 0.15);
     }
 
     if (this.turboOsc && this.turboGain) {
       this.turboOsc.frequency.setTargetAtTime(460 + load * 1450, now, 0.22);
-      this.turboGain.gain.setTargetAtTime(0.002 + load * 0.036, now, 0.18);
+      this.turboGain.gain.setTargetAtTime(isDerailed ? 0 : 0.002 + load * 0.036, now, 0.18);
     }
 
-    // 2. Rail-joint broad-gauge track clack
-    if (t.railJointTriggered) {
+    if (t.railJointTriggered && !isDerailed) {
       this.triggerTrackClack(t.speedMs);
     }
 
-    // 3. Air-brake hiss & metallic screech
     if (this.brakeHissGain && this.screechGain && this.screechOsc) {
-      const brakingAtSpeed = t.brakePressure > 0.05 && t.speedKmh > 1.5;
+      const brakingAtSpeed = !isDerailed && t.brakePressure > 0.05 && t.speedKmh > 1.5;
       const hissVol = brakingAtSpeed ? t.brakePressure * 0.14 : 0;
       this.brakeHissGain.gain.setTargetAtTime(hissVol, now, 0.08);
 
       const screechActive =
-        ((t.emergencyBrakeActive || t.brakePressure > 0.45) && t.speedKmh > 6) ||
-        t.isCurveOverspeed;
-      const screechVol = screechActive ? (t.emergencyBrakeActive ? 0.055 : 0.032) : 0;
+        !isDerailed &&
+        (((t.emergencyBrakeActive || t.brakePressure > 0.45) && t.speedKmh > 6) ||
+          t.isCurveOverspeed ||
+          t.isWheelSlip);
+      const screechVol = screechActive
+        ? t.emergencyBrakeActive
+          ? 0.055
+          : t.isWheelSlip
+            ? 0.025
+            : 0.034
+        : 0;
       this.screechOsc.frequency.setTargetAtTime(2350 + Math.sin(now * 9) * 85, now, 0.06);
       this.screechGain.gain.setTargetAtTime(screechVol, now, 0.09);
     }
 
-    // Keep horn synced if held
     if (this.hornHeld && this.hornGain && this.hornGain.gain.value < 0.05) {
       this.hornGain.gain.setTargetAtTime(0.32, now, 0.03);
     }

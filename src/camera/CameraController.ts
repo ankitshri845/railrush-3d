@@ -6,7 +6,7 @@ export type CameraMode = 'chase' | 'cab' | 'flyby';
 
 /**
  * 3-mode Camera Controller:
- * - Smooth Chase Cam: elevated & pulled back to frame WDP-4D + curving LHB coaches clearly
+ * - Smooth Chase Cam: full 360-degree touch-drag orbit (multi-touch safe), mouse wheel zoom, framing WDP-4D + LHB coaches
  * - Driver Cab Cam: inside lead cab looking through protective windshield grille with suspension bob
  * - Scenic Side/Flyby Cam: dynamic trackside camera watching the entire rake thunder past
  */
@@ -17,16 +17,18 @@ export class CameraController {
   private readonly smoothLook = new THREE.Vector3();
   private initialized = false;
 
-  private orbitYaw = 0.36;
+  private orbitYaw = 0.38;
   private orbitPitch = 0.21;
-  private dragging = false;
+  private orbitDist = 25.0;
+  private activePointerId: number | null = null;
   private lastPointerX = 0;
   private lastPointerY = 0;
 
-  // Flyby state
+  // Flyby & derailment shake state
   private flybyAnchorS = -999;
   private flybySide = 1;
   private readonly flybyCamPos = new THREE.Vector3();
+  private shakeStrength = 0;
 
   private readonly tmpPos = new THREE.Vector3();
   private readonly tmpLook = new THREE.Vector3();
@@ -35,33 +37,56 @@ export class CameraController {
 
   constructor(domElement: HTMLElement) {
     domElement.addEventListener('pointerdown', (e) => {
-      if (e.target !== domElement) return;
-      this.dragging = true;
+      if (e.target !== domElement || this.activePointerId !== null) return;
+      this.activePointerId = e.pointerId;
       this.lastPointerX = e.clientX;
       this.lastPointerY = e.clientY;
+      try {
+        domElement.setPointerCapture(e.pointerId);
+      } catch {
+        // Ignore if capture is unsupported
+      }
     });
 
-    window.addEventListener('pointermove', (e) => {
-      if (!this.dragging) return;
+    domElement.addEventListener('pointermove', (e) => {
+      if (this.activePointerId !== e.pointerId) return;
       const dx = e.clientX - this.lastPointerX;
       const dy = e.clientY - this.lastPointerY;
       this.lastPointerX = e.clientX;
       this.lastPointerY = e.clientY;
 
       if (this.mode === 'chase') {
-        this.orbitYaw -= dx * 0.0055;
-        this.orbitPitch = Math.max(-0.04, Math.min(0.65, this.orbitPitch + dy * 0.004));
+        // Full 360° touch-drag orbit (front 3/4, side, rear)
+        this.orbitYaw -= dx * 0.0065;
+        this.orbitPitch = Math.max(-0.02, Math.min(0.85, this.orbitPitch + dy * 0.0045));
       } else if (this.mode === 'cab') {
         this.orbitYaw = Math.max(-0.65, Math.min(0.65, this.orbitYaw - dx * 0.003));
         this.orbitPitch = Math.max(-0.25, Math.min(0.25, this.orbitPitch + dy * 0.003));
       }
     });
 
-    const endDrag = () => {
-      this.dragging = false;
+    const endDrag = (e: PointerEvent) => {
+      if (this.activePointerId === e.pointerId) {
+        this.activePointerId = null;
+      }
     };
-    window.addEventListener('pointerup', endDrag);
-    window.addEventListener('pointercancel', endDrag);
+    domElement.addEventListener('pointerup', endDrag);
+    domElement.addEventListener('pointercancel', endDrag);
+    domElement.addEventListener('lostpointercapture', endDrag);
+
+    domElement.addEventListener(
+      'wheel',
+      (e) => {
+        if (this.mode !== 'chase') return;
+        e.preventDefault();
+        this.orbitDist = Math.max(14, Math.min(40, this.orbitDist + e.deltaY * 0.02));
+      },
+      { passive: false }
+    );
+  }
+
+  public triggerShake(amount: number): void {
+    this.shakeStrength = Math.max(this.shakeStrength, amount);
   }
 
   public toggleMode(): CameraMode {
@@ -74,7 +99,7 @@ export class CameraController {
       this.flybyAnchorS = -999;
     } else {
       this.mode = 'chase';
-      this.orbitYaw = 0.36;
+      this.orbitYaw = 0.38;
       this.orbitPitch = 0.21;
     }
     this.initialized = false;
@@ -84,9 +109,11 @@ export class CameraController {
   public resetView(): void {
     this.initialized = false;
     this.flybyAnchorS = -999;
+    this.shakeStrength = 0;
     if (this.mode === 'chase') {
-      this.orbitYaw = 0.36;
+      this.orbitYaw = 0.38;
       this.orbitPitch = 0.21;
+      this.orbitDist = 25.0;
     } else if (this.mode === 'cab') {
       this.orbitYaw = 0;
       this.orbitPitch = 0;
@@ -119,11 +146,11 @@ export class CameraController {
 
       camera.position.copy(this.tmpPos);
       camera.lookAt(this.tmpLook);
+      this.applyShake(camera, dt);
       return;
     }
 
     if (this.mode === 'flyby') {
-      // Re-anchor scenic side camera ahead whenever train's 6-coach rake has passed
       if (
         this.flybyAnchorS < 0 ||
         trainS > this.flybyAnchorS + 165 ||
@@ -134,7 +161,7 @@ export class CameraController {
         const f = spline.sampleAt(this.flybyAnchorS);
         this.flybyCamPos
           .copy(f.position)
-          .addScaledVector(f.right, this.flybySide * 13.5)
+          .addScaledVector(f.right, this.flybySide * 14.5)
           .addScaledVector(f.up, 3.8);
       }
 
@@ -154,15 +181,16 @@ export class CameraController {
       camera.up.copy(this.tmpUp);
       camera.position.copy(this.flybyCamPos);
       camera.lookAt(this.smoothLook);
+      this.applyShake(camera, dt);
       return;
     }
 
-    // Elevated & pulled-back Smooth Chase Cam framing WDP-4D + curving LHB coaches cleanly
+    // Smooth 360-Orbit Chase Cam
     this.tmpForward.set(0, 0, 1).applyQuaternion(loco.root.quaternion).normalize();
     const baseYaw = Math.atan2(this.tmpForward.x, this.tmpForward.z) + this.orbitYaw;
-    const dist = 24.5;
+    const dist = this.orbitDist;
     const horizDist = dist * Math.cos(this.orbitPitch);
-    const height = 3.1 + dist * Math.sin(this.orbitPitch);
+    const height = 2.6 + dist * Math.sin(this.orbitPitch);
 
     this.tmpPos.set(
       loco.root.position.x - Math.sin(baseYaw) * horizDist,
@@ -170,11 +198,10 @@ export class CameraController {
       loco.root.position.z - Math.cos(baseYaw) * horizDist
     );
 
-    // Look slightly toward the center-rear of the locomotive so curving coaches fill the frame cleanly
     this.tmpLook.set(
-      loco.root.position.x - this.tmpForward.x * 3.5,
+      loco.root.position.x - this.tmpForward.x * 2.5,
       loco.root.position.y + 2.2,
-      loco.root.position.z - this.tmpForward.z * 3.5
+      loco.root.position.z - this.tmpForward.z * 2.5
     );
 
     if (!this.initialized) {
@@ -182,13 +209,13 @@ export class CameraController {
       this.smoothLook.copy(this.tmpLook);
       this.initialized = true;
     } else {
-      const posAlpha = 1 - Math.exp(-7.2 * dt);
-      const lookAlpha = 1 - Math.exp(-10.0 * dt);
+      const posAlpha = 1 - Math.exp(-8.5 * dt);
+      const lookAlpha = 1 - Math.exp(-11.0 * dt);
       this.smoothPos.lerp(this.tmpPos, posAlpha);
       this.smoothLook.lerp(this.tmpLook, lookAlpha);
     }
 
-    const minCamY = loco.root.position.y + 1.4;
+    const minCamY = loco.root.position.y + 1.2;
     if (this.smoothPos.y < minCamY) {
       this.smoothPos.y = minCamY;
     }
@@ -196,5 +223,16 @@ export class CameraController {
     camera.up.copy(this.tmpUp);
     camera.position.copy(this.smoothPos);
     camera.lookAt(this.smoothLook);
+    this.applyShake(camera, dt);
+  }
+
+  private applyShake(camera: THREE.PerspectiveCamera, dt: number): void {
+    if (this.shakeStrength <= 0.01) {
+      this.shakeStrength = 0;
+      return;
+    }
+    camera.position.x += (Math.random() - 0.5) * this.shakeStrength * 0.85;
+    camera.position.y += (Math.random() - 0.5) * this.shakeStrength * 0.85;
+    this.shakeStrength = Math.max(0, this.shakeStrength - dt * 1.45);
   }
 }

@@ -1,18 +1,40 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
-import { HALF_GAUGE, TrackSpline } from './TrackSpline';
+import {
+  curvatureToSpeedLimitKmh,
+  HALF_GAUGE,
+  STATION_INTERVAL_M,
+  TrackSpline,
+} from './TrackSpline';
 import {
   createBallastTexture,
   createConcreteTexture,
   createKmPostTexture,
+  createSparkTexture,
+  createSpeedBoardTexture,
   createTerrainTexture,
 } from './ProceduralTextures';
 
+export type WeatherMode = 'day' | 'sunset' | 'night' | 'rain';
+
 const CHUNK_LEN = 250;
+const RAIN_COUNT = 260;
+
+interface SignalHandle {
+  s: number;
+  blockIdx: number;
+  kind: 'block' | 'approach' | 'starter';
+  greenMesh: THREE.Mesh;
+  yellowMesh: THREE.Mesh;
+  redMesh: THREE.Mesh;
+  halo: THREE.Sprite;
+  haloMat: THREE.SpriteMaterial;
+}
 
 interface StreamedChunk {
   index: number;
   group: THREE.Group;
+  signals: SignalHandle[];
   disposableGeos: THREE.BufferGeometry[];
   disposableMats: THREE.Material[];
   disposableTexs: THREE.Texture[];
@@ -20,23 +42,28 @@ interface StreamedChunk {
 
 /**
  * Endless chunk-streamed railway world optimized for 60 FPS on Android:
- * - Warm golden-hour/daylight sky dome with visible glowing sun & horizon FogExp2
- * - Streams 250m track & countryside chunks ahead and disposes old chunks behind
- * - Vibrant Indian countryside patchwork fields, rolling hills, banyan/neem & palm trees
- * - Steel-truss river bridges, 3-aspect Indian railway signals, level crossings (phatak),
- *   concrete poles, village cottages, and yellow/black kilometer stones
+ * - Supports Daylight, Golden Sunset, Night Mode (stars + emissive signals), and Monsoon Rain (streaks + mist)
+ * - Streams 250m track & countryside chunks with organic irregular fields & grassy embankments
+ * - Active 3-aspect railway signals, curve speed boards, level crossings, steel truss bridges, and trees
  */
 export class Environment {
   public readonly worldGroup = new THREE.Group();
+  public readonly hemiLight: THREE.HemisphereLight;
   public readonly sunLight: THREE.DirectionalLight;
+  private readonly scene: THREE.Scene;
+  private readonly fog: THREE.FogExp2;
   private readonly skyDome: THREE.Mesh;
   private readonly sunSprite: THREE.Sprite;
+  private readonly starPoints: THREE.Points;
+  private readonly rainLines: THREE.LineSegments;
+  private readonly rainPositions: Float32Array;
   private readonly sunDir = new THREE.Vector3(0.55, 0.42, 0.72).normalize();
 
+  public weather: WeatherMode = 'day';
   private readonly chunks = new Map<number, StreamedChunk>();
   private readonly spline: TrackSpline;
 
-  // Shared materials & prototype geometries reused across all streamed chunks
+  // Shared materials & prototype geometries
   private readonly railMat: THREE.MeshStandardMaterial;
   private readonly ballastMat: THREE.MeshStandardMaterial;
   private readonly sleeperMat: THREE.MeshStandardMaterial;
@@ -54,6 +81,7 @@ export class Environment {
   private readonly greenLampMat: THREE.MeshBasicMaterial;
   private readonly yellowLampMat: THREE.MeshBasicMaterial;
   private readonly redLampMat: THREE.MeshBasicMaterial;
+  private readonly glowTex: THREE.CanvasTexture;
   private readonly roadMat: THREE.MeshStandardMaterial;
   private readonly barrierYellowMat: THREE.MeshStandardMaterial;
   private readonly houseWallMat: THREE.MeshStandardMaterial;
@@ -68,12 +96,12 @@ export class Environment {
   private readonly poleGeo: THREE.BoxGeometry;
 
   constructor(scene: THREE.Scene, spline: TrackSpline) {
+    this.scene = scene;
     this.spline = spline;
 
-    // Warm golden-hour atmospheric horizon matched to FogExp2 & camera.far = 300
-    const fogColor = new THREE.Color(0xe8d4b4);
-    scene.background = fogColor;
-    scene.fog = new THREE.FogExp2(fogColor.getHex(), 0.0056);
+    this.fog = new THREE.FogExp2(0xdce6ee, 0.0046);
+    scene.background = new THREE.Color(0xdce6ee);
+    scene.fog = this.fog;
 
     this.skyDome = this.createSkyDome();
     scene.add(this.skyDome);
@@ -81,16 +109,25 @@ export class Environment {
     this.sunSprite = this.createSunGlowSprite();
     scene.add(this.sunSprite);
 
-    // Brighter daylight/golden-hour lighting so colors pop cleanly
-    const hemi = new THREE.HemisphereLight(0xbbe2ff, 0x6c8744, 1.25);
-    scene.add(hemi);
+    this.starPoints = this.createStarfield();
+    this.starPoints.visible = false;
+    scene.add(this.starPoints);
 
-    this.sunLight = new THREE.DirectionalLight(0xffe9c2, 2.85);
+    // Rain streak pool (1 draw call)
+    this.rainPositions = new Float32Array(RAIN_COUNT * 6);
+    this.rainLines = this.createRainStreaks();
+    this.rainLines.visible = false;
+    scene.add(this.rainLines);
+
+    this.hemiLight = new THREE.HemisphereLight(0xcbe8ff, 0x628040, 1.35);
+    scene.add(this.hemiLight);
+
+    this.sunLight = new THREE.DirectionalLight(0xfff5de, 2.95);
     this.sunLight.castShadow = true;
     this.sunLight.shadow.mapSize.set(1024, 1024);
     this.sunLight.shadow.camera.near = 4;
-    this.sunLight.shadow.camera.far = 140;
-    const d = 42;
+    this.sunLight.shadow.camera.far = 145;
+    const d = 44;
     this.sunLight.shadow.camera.left = -d;
     this.sunLight.shadow.camera.right = d;
     this.sunLight.shadow.camera.top = d;
@@ -99,16 +136,17 @@ export class Environment {
     scene.add(this.sunLight);
     scene.add(this.sunLight.target);
 
-    // Shared procedural textures & materials
     const ballastTex = createBallastTexture();
     const concreteTex = createConcreteTexture();
     const terrainTex = createTerrainTexture();
-    terrainTex.repeat.set(3, 5);
+    terrainTex.repeat.set(2, 3);
+
+    this.glowTex = createSparkTexture();
 
     this.railMat = new THREE.MeshStandardMaterial({
-      color: 0x767c82,
+      color: 0x7b8289,
       metalness: 0.86,
-      roughness: 0.26,
+      roughness: 0.25,
     });
     this.ballastMat = new THREE.MeshStandardMaterial({
       map: ballastTex,
@@ -129,7 +167,7 @@ export class Environment {
     this.terrainMat = new THREE.MeshStandardMaterial({
       map: terrainTex,
       vertexColors: true,
-      roughness: 0.92,
+      roughness: 0.93,
       metalness: 0.02,
     });
     this.bridgeConcreteMat = new THREE.MeshStandardMaterial({
@@ -178,9 +216,9 @@ export class Environment {
       roughness: 0.5,
       metalness: 0.65,
     });
-    this.greenLampMat = new THREE.MeshBasicMaterial({ color: 0x22c55e });
-    this.yellowLampMat = new THREE.MeshBasicMaterial({ color: 0xfacc15 });
-    this.redLampMat = new THREE.MeshBasicMaterial({ color: 0xef4444 });
+    this.greenLampMat = new THREE.MeshBasicMaterial({ color: 0x22ff66 });
+    this.yellowLampMat = new THREE.MeshBasicMaterial({ color: 0xffd60a });
+    this.redLampMat = new THREE.MeshBasicMaterial({ color: 0xff3b30 });
     this.roadMat = new THREE.MeshStandardMaterial({
       color: 0x424549,
       roughness: 0.9,
@@ -200,7 +238,6 @@ export class Environment {
       roughness: 0.8,
     });
 
-    // Prototype geometries
     this.sleeperGeo = new THREE.BoxGeometry(2.74, 0.16, 0.24);
     const clipLeft = new THREE.BoxGeometry(0.18, 0.05, 0.18);
     clipLeft.translate(-HALF_GAUGE, 0.09, 0);
@@ -208,7 +245,6 @@ export class Environment {
     clipRight.translate(HALF_GAUGE, 0.09, 0);
     this.combinedClipGeo = mergeGeometries([clipLeft, clipRight]);
 
-    // Multi-clustered Banyan/Neem tree prototype
     const nTrunk = new THREE.CylinderGeometry(0.2, 0.38, 3.2, 6);
     nTrunk.translate(0, 1.6, 0);
     const branchA = new THREE.CylinderGeometry(0.1, 0.16, 1.6, 5);
@@ -228,7 +264,6 @@ export class Environment {
     c3.translate(1.0, 3.5, -0.35);
     this.neemCrownGeo = mergeGeometries([c1, c2, c3]);
 
-    // Slender Palm / Coconut tree prototype
     const pTrunk = new THREE.CylinderGeometry(0.12, 0.22, 7.2, 6);
     pTrunk.translate(0, 3.6, 0);
     this.palmTrunkGeo = pTrunk;
@@ -243,24 +278,44 @@ export class Environment {
       fronds.push(f);
     }
     this.palmCrownGeo = mergeGeometries(fronds);
-
     this.poleGeo = new THREE.BoxGeometry(0.16, 4.4, 0.16);
 
     scene.add(this.worldGroup);
+    this.setWeatherMode('day');
     this.updateStreaming(190);
   }
 
   private createSkyDome(): THREE.Mesh {
     const geo = new THREE.SphereGeometry(285, 28, 18);
-    const pos = geo.attributes.position;
-    const colors = new Float32Array(pos.count * 3);
+    const count = geo.attributes.position.count;
+    geo.setAttribute('color', new THREE.BufferAttribute(new Float32Array(count * 3), 3));
+    const mat = new THREE.MeshBasicMaterial({
+      vertexColors: true,
+      side: THREE.BackSide,
+      fog: false,
+      depthWrite: false,
+    });
+    const mesh = new THREE.Mesh(geo, mat);
+    mesh.renderOrder = -10;
+    return mesh;
+  }
 
-    const zenith = new THREE.Color(0x3b82c4);
-    const midSky = new THREE.Color(0x8ec5e8);
-    const horizon = new THREE.Color(0xf2d7ae);
-    const groundFade = new THREE.Color(0xe5cfa9);
+  private paintSkyDome(
+    zenithHex: number,
+    midHex: number,
+    horizonHex: number,
+    sunTintHex: number,
+    sunGlowStrength: number
+  ): void {
+    const geo = this.skyDome.geometry;
+    const pos = geo.attributes.position;
+    const colAttr = geo.attributes.color as THREE.BufferAttribute;
+
+    const zenith = new THREE.Color(zenithHex);
+    const midSky = new THREE.Color(midHex);
+    const horizon = new THREE.Color(horizonHex);
+    const sunCol = new THREE.Color(sunTintHex);
     const tmp = new THREE.Color();
-    const sunCol = new THREE.Color(0xffdfa3);
     const dir = new THREE.Vector3();
 
     for (let i = 0; i < pos.count; i++) {
@@ -271,28 +326,16 @@ export class Environment {
       } else if (yNorm >= 0) {
         tmp.lerpColors(horizon, midSky, yNorm / 0.32);
       } else {
-        tmp.lerpColors(horizon, groundFade, Math.min(1, -yNorm / 0.25));
+        tmp.copy(horizon);
       }
 
-      // Warm golden solar scatter around sun direction
-      const sunDot = Math.max(0, dir.dot(this.sunDir));
-      tmp.lerp(sunCol, Math.pow(sunDot, 5) * 0.65);
-
-      colors[i * 3] = tmp.r;
-      colors[i * 3 + 1] = tmp.g;
-      colors[i * 3 + 2] = tmp.b;
+      if (sunGlowStrength > 0) {
+        const sunDot = Math.max(0, dir.dot(this.sunDir));
+        tmp.lerp(sunCol, Math.pow(sunDot, 5) * sunGlowStrength);
+      }
+      colAttr.setXYZ(i, tmp.r, tmp.g, tmp.b);
     }
-
-    geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
-    const mat = new THREE.MeshBasicMaterial({
-      vertexColors: true,
-      side: THREE.BackSide,
-      fog: false,
-      depthWrite: false,
-    });
-    const mesh = new THREE.Mesh(geo, mat);
-    mesh.renderOrder = -10;
-    return mesh;
+    colAttr.needsUpdate = true;
   }
 
   private createSunGlowSprite(): THREE.Sprite {
@@ -318,17 +361,138 @@ export class Environment {
       fog: false,
     });
     const sprite = new THREE.Sprite(mat);
-    sprite.scale.set(48, 48, 1);
+    sprite.scale.set(46, 46, 1);
     sprite.renderOrder = -9;
     return sprite;
   }
 
-  public reset(): void {
+  private createStarfield(): THREE.Points {
+    const count = 340;
+    const positions = new Float32Array(count * 3);
+    for (let i = 0; i < count; i++) {
+      const theta = Math.random() * Math.PI * 2;
+      const phi = Math.random() * Math.PI * 0.44; // upper hemisphere only
+      const r = 272;
+      positions[i * 3] = Math.sin(phi) * Math.cos(theta) * r;
+      positions[i * 3 + 1] = Math.cos(phi) * r;
+      positions[i * 3 + 2] = Math.sin(phi) * Math.sin(theta) * r;
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    const mat = new THREE.PointsMaterial({
+      color: 0xe2eeff,
+      size: 1.4,
+      transparent: true,
+      opacity: 0.85,
+      fog: false,
+      depthWrite: false,
+    });
+    const pts = new THREE.Points(geo, mat);
+    pts.renderOrder = -8;
+    return pts;
+  }
+
+  private createRainStreaks(): THREE.LineSegments {
+    for (let i = 0; i < RAIN_COUNT; i++) {
+      const x = (Math.random() - 0.5) * 56;
+      const y = Math.random() * 24;
+      const z = (Math.random() - 0.5) * 56;
+      this.rainPositions[i * 6] = x;
+      this.rainPositions[i * 6 + 1] = y;
+      this.rainPositions[i * 6 + 2] = z;
+      this.rainPositions[i * 6 + 3] = x - 0.14;
+      this.rainPositions[i * 6 + 4] = y - 1.25;
+      this.rainPositions[i * 6 + 5] = z - 0.14;
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(this.rainPositions, 3));
+    const mat = new THREE.LineBasicMaterial({
+      color: 0xcbd8e6,
+      transparent: true,
+      opacity: 0.46,
+      depthWrite: false,
+    });
+    const lines = new THREE.LineSegments(geo, mat);
+    lines.frustumCulled = false;
+    return lines;
+  }
+
+  public setWeatherMode(mode: WeatherMode): void {
+    this.weather = mode;
+
+    if (mode === 'day') {
+      this.sunDir.set(0.48, 0.58, 0.66).normalize();
+      this.paintSkyDome(0x2a76c7, 0x7fbbe6, 0xe0ecf4, 0xfff5db, 0.35);
+      (this.scene.background as THREE.Color).setHex(0xdce8f0);
+      this.fog.color.setHex(0xdce8f0);
+      this.fog.density = 0.0044;
+      this.hemiLight.color.setHex(0xd6edff);
+      this.hemiLight.groundColor.setHex(0x648040);
+      this.hemiLight.intensity = 1.35;
+      this.sunLight.color.setHex(0xfff8e6);
+      this.sunLight.intensity = 3.0;
+      this.sunSprite.visible = true;
+      (this.sunSprite.material as THREE.SpriteMaterial).color.setHex(0xfffbe8);
+      this.starPoints.visible = false;
+      this.rainLines.visible = false;
+      this.railMat.roughness = 0.25;
+    } else if (mode === 'sunset') {
+      this.sunDir.set(0.62, 0.24, 0.74).normalize();
+      this.paintSkyDome(0x2e4e8c, 0xc28b78, 0xf2bf86, 0xffd185, 0.72);
+      (this.scene.background as THREE.Color).setHex(0xebc294);
+      this.fog.color.setHex(0xebc294);
+      this.fog.density = 0.0054;
+      this.hemiLight.color.setHex(0xffd2a6);
+      this.hemiLight.groundColor.setHex(0x5e5838);
+      this.hemiLight.intensity = 1.15;
+      this.sunLight.color.setHex(0xffbd75);
+      this.sunLight.intensity = 2.65;
+      this.sunSprite.visible = true;
+      (this.sunSprite.material as THREE.SpriteMaterial).color.setHex(0xffcf7a);
+      this.starPoints.visible = false;
+      this.rainLines.visible = false;
+      this.railMat.roughness = 0.26;
+    } else if (mode === 'night') {
+      this.sunDir.set(-0.4, 0.55, 0.72).normalize();
+      this.paintSkyDome(0x040914, 0x0b172c, 0x16243b, 0x4b6a99, 0.12);
+      (this.scene.background as THREE.Color).setHex(0x0d1524);
+      this.fog.color.setHex(0x0d1524);
+      this.fog.density = 0.0068;
+      this.hemiLight.color.setHex(0x3a5482);
+      this.hemiLight.groundColor.setHex(0x101824);
+      this.hemiLight.intensity = 0.52;
+      this.sunLight.color.setHex(0x7fa6e0);
+      this.sunLight.intensity = 0.58;
+      this.sunSprite.visible = false;
+      this.starPoints.visible = true;
+      this.rainLines.visible = false;
+      this.railMat.roughness = 0.22;
+    } else {
+      // Monsoon Rain
+      this.sunDir.set(0.3, 0.65, 0.6).normalize();
+      this.paintSkyDome(0x475569, 0x6b7c8f, 0x9aa8b6, 0xcbd5e1, 0.08);
+      (this.scene.background as THREE.Color).setHex(0x8e9da9);
+      this.fog.color.setHex(0x8e9da9);
+      this.fog.density = 0.0105;
+      this.hemiLight.color.setHex(0x9fb0c2);
+      this.hemiLight.groundColor.setHex(0x475e3c);
+      this.hemiLight.intensity = 1.05;
+      this.sunLight.color.setHex(0xc8d4e0);
+      this.sunLight.intensity = 1.05;
+      this.sunSprite.visible = false;
+      this.starPoints.visible = false;
+      this.rainLines.visible = true;
+      // Wet glistening rails in rain!
+      this.railMat.roughness = 0.11;
+    }
+  }
+
+  public reset(anchorS = 190): void {
     for (const chunk of this.chunks.values()) {
       this.disposeChunk(chunk);
     }
     this.chunks.clear();
-    this.updateStreaming(190);
+    this.updateStreaming(anchorS);
   }
 
   public updateStreaming(trainS: number): void {
@@ -364,6 +528,7 @@ export class Environment {
     const sStart = chunkIndex * CHUNK_LEN;
     const sEnd = sStart + CHUNK_LEN;
     const group = new THREE.Group();
+    const signals: SignalHandle[] = [];
     const disposableGeos: THREE.BufferGeometry[] = [];
     const disposableMats: THREE.Material[] = [];
     const disposableTexs: THREE.Texture[] = [];
@@ -371,13 +536,9 @@ export class Environment {
     const bridge = TrackSpline.getBridgeSpanInRange(sStart, sEnd);
     const crossingS = TrackSpline.getLevelCrossingInRange(sStart, sEnd);
 
-    // 1. Track Ballast, Metallic Rails, and Instanced Concrete Sleepers
     this.buildChunkTrack(sStart, sEnd, group, disposableGeos);
-
-    // 2. Countryside Terrain Corridor & Distant Low-Poly Hills
     this.buildChunkTerrain(sStart, sEnd, bridge, group, disposableGeos);
 
-    // 3. Steel Truss River Bridge (when chunk intersects a bridge span)
     if (bridge) {
       const bStart = Math.max(sStart, bridge.startS);
       const bEnd = Math.min(sEnd, bridge.endS);
@@ -386,15 +547,24 @@ export class Environment {
       }
     }
 
-    // 4. Rural Level Crossing ("Phatak") + Village Cottages
     if (crossingS !== null) {
       this.buildLevelCrossing(crossingS, group, disposableGeos);
     }
 
-    // 5. Instanced Trees (Neem/Banyan + Palms), Concrete Poles, Signals, Km Stones
-    this.buildChunkProps(chunkIndex, sStart, sEnd, bridge, crossingS, group, disposableGeos, disposableMats, disposableTexs);
+    this.buildChunkProps(
+      chunkIndex,
+      sStart,
+      sEnd,
+      bridge,
+      crossingS,
+      group,
+      signals,
+      disposableGeos,
+      disposableMats,
+      disposableTexs
+    );
 
-    return { index: chunkIndex, group, disposableGeos, disposableMats, disposableTexs };
+    return { index: chunkIndex, group, signals, disposableGeos, disposableMats, disposableTexs };
   }
 
   private buildChunkTrack(
@@ -500,7 +670,6 @@ export class Environment {
 
     group.add(new THREE.Mesh(railGeo, this.railMat));
 
-    // Instanced concrete sleepers every 0.65 m
     const spacing = 0.65;
     const sPositions: number[] = [];
     for (let s = sStart + spacing * 0.5; s < sEnd; s += spacing) {
@@ -539,7 +708,8 @@ export class Environment {
   ): void {
     const step = 12.5;
     const samples = Math.floor((sEnd - sStart) / step) + 1;
-    const latOffsets = [-115, -72, -38, -16, -5.2, -2.1, 2.1, 5.2, 16, 38, 72, 115];
+    // Continuous grassy embankment flanks ballast at |ox| = 2.05 .. 5.8 before opening to fields
+    const latOffsets = [-125, -78, -42, -18, -5.8, -2.6, -2.05, 2.05, 2.6, 5.8, 18, 42, 78, 125];
     const cols = latOffsets.length;
 
     const positions: number[] = [];
@@ -547,10 +717,10 @@ export class Environment {
     const uvs: number[] = [];
     const indices: number[] = [];
 
-    const brightMeadow = new THREE.Color(0xc2d8a4);
-    const warmHarvest = new THREE.Color(0xe6d9a2);
-    const vergeGrass = new THREE.Color(0x9fb872);
-    const distantHill = new THREE.Color(0x88ab6e);
+    const fieldTintA = new THREE.Color(0xdce6cc);
+    const fieldTintB = new THREE.Color(0xebe3c8);
+    const grassEmbankment = new THREE.Color(0x7ca64e);
+    const distantHill = new THREE.Color(0x95b87b);
     const valleyDirt = new THREE.Color(0x9c8260);
     const tmpCol = new THREE.Color();
 
@@ -566,8 +736,9 @@ export class Environment {
         valleyDip = Math.sin(t * Math.PI * 0.5) * 14.8;
       }
 
-      const nearStation = Math.abs(((s - 1800) % 2000 + 2000) % 2000) < 130 ||
-        Math.abs((((s - 1800) % 2000 + 2000) % 2000) - 2000) < 130;
+      const nearStation =
+        Math.abs((((s - 1800) % 2000) + 2000) % 2000) < 130 ||
+        Math.abs(((((s - 1800) % 2000) + 2000) % 2000) - 2000) < 130;
 
       for (let j = 0; j < cols; j++) {
         const ox = latOffsets[j];
@@ -575,15 +746,15 @@ export class Environment {
         const pz = f.position.z + f.right.z * ox;
 
         let py = f.position.y - 0.52;
-        if (Math.abs(ox) <= 2.3) {
-          py = f.position.y - 0.52 - valleyDip;
-        } else if (Math.abs(ox) <= 5.5) {
-          py = f.position.y - 0.68 - valleyDip;
+        if (Math.abs(ox) <= 2.7) {
+          py = f.position.y - 0.48 - valleyDip;
+        } else if (Math.abs(ox) <= 6.0) {
+          py = f.position.y - 0.65 - valleyDip;
         } else {
           const hillWave =
             Math.sin(s * 0.012 + ox * 0.04) * 2.8 +
             Math.cos(s * 0.021 - ox * 0.03) * 1.8;
-          const outerHill = Math.max(0, (Math.abs(ox) - 34) * 0.18);
+          const outerHill = Math.max(0, (Math.abs(ox) - 36) * 0.18);
           py = f.position.y - 0.78 + hillWave * 0.7 + outerHill - valleyDip;
 
           if (nearStation && ox > 0 && ox < 26) {
@@ -592,17 +763,18 @@ export class Environment {
         }
 
         positions.push(px, py, pz);
-        uvs.push((ox + 120) * 0.015, s * 0.018);
+        // Slightly warped UVs so organic farm texture flows naturally without rectangular grid lines
+        uvs.push((ox + 125) * 0.0085 + Math.sin(s * 0.01) * 0.06, s * 0.0085);
 
         if (valleyDip > 3.5) {
           tmpCol.copy(valleyDirt);
-        } else if (Math.abs(ox) <= 6) {
-          tmpCol.copy(vergeGrass);
-        } else if (Math.abs(ox) >= 70) {
+        } else if (Math.abs(ox) <= 6.0) {
+          tmpCol.copy(grassEmbankment);
+        } else if (Math.abs(ox) >= 75) {
           tmpCol.copy(distantHill);
         } else {
-          const blend = 0.5 + 0.5 * Math.sin(s * 0.015 + ox * 0.09);
-          tmpCol.lerpColors(brightMeadow, warmHarvest, blend);
+          const blend = 0.5 + 0.5 * Math.sin(s * 0.015 + ox * 0.07);
+          tmpCol.lerpColors(fieldTintA, fieldTintB, blend);
         }
         colors.push(tmpCol.r, tmpCol.g, tmpCol.b);
       }
@@ -660,7 +832,6 @@ export class Environment {
       deck.receiveShadow = true;
       group.add(deck);
 
-      // Steel Warren/Pratt Truss Cage on both sides + top cross bracing
       for (const side of [-2.48, 2.48]) {
         const topChord = new THREE.Mesh(sideChordGeo, this.bridgeSteelMat);
         topChord.position
@@ -723,7 +894,6 @@ export class Environment {
     lcGroup.position.copy(f.position);
     lcGroup.quaternion.setFromRotationMatrix(basis);
 
-    // Asphalt road crossing perpendicular to track
     const roadGeo = new THREE.BoxGeometry(58, 0.14, 6.2);
     disposableGeos.push(roadGeo);
     const road = new THREE.Mesh(roadGeo, this.roadMat);
@@ -731,7 +901,6 @@ export class Environment {
     road.receiveShadow = true;
     lcGroup.add(road);
 
-    // Yellow-and-black phatak boom barriers (raised upright for clear train passage!)
     const postGeo = new THREE.BoxGeometry(0.24, 1.4, 0.24);
     const boomGeo = new THREE.BoxGeometry(0.12, 4.6, 0.12);
     disposableGeos.push(postGeo, boomGeo);
@@ -743,11 +912,10 @@ export class Environment {
 
       const boom = new THREE.Mesh(boomGeo, this.barrierYellowMat);
       boom.position.set(side, 3.05, side > 0 ? -3.4 : 3.4);
-      boom.rotation.x = side > 0 ? 0.14 : -0.14; // Upright open gate
+      boom.rotation.x = side > 0 ? 0.14 : -0.14;
       lcGroup.add(boom);
     }
 
-    // Small gatekeeper cabin
     const cabinGeo = new THREE.BoxGeometry(2.8, 2.6, 2.8);
     const roofGeo = new THREE.ConeGeometry(2.4, 1.0, 4);
     roofGeo.rotateY(Math.PI / 4);
@@ -763,6 +931,71 @@ export class Environment {
     group.add(lcGroup);
   }
 
+  private createSignalAt(
+    sigS: number,
+    kind: 'block' | 'approach' | 'starter',
+    group: THREE.Group,
+    signals: SignalHandle[],
+    disposableGeos: THREE.BufferGeometry[],
+    disposableMats: THREE.Material[]
+  ): void {
+    const f = this.spline.sampleAt(sigS);
+    const basis = new THREE.Matrix4().makeBasis(f.right, f.up, f.tangent);
+    const sigGroup = new THREE.Group();
+    sigGroup.position
+      .copy(f.position)
+      .addScaledVector(f.right, -2.55)
+      .addScaledVector(f.up, -0.2);
+    sigGroup.quaternion.setFromRotationMatrix(basis);
+
+    const mastGeo = new THREE.CylinderGeometry(0.08, 0.1, 4.9, 8);
+    const headGeo = new THREE.BoxGeometry(0.48, 1.38, 0.34);
+    const lensGeo = new THREE.CylinderGeometry(0.12, 0.12, 0.08, 12);
+    lensGeo.rotateX(Math.PI / 2);
+    disposableGeos.push(mastGeo, headGeo, lensGeo);
+
+    const mast = new THREE.Mesh(mastGeo, this.signalPostMat);
+    mast.position.y = 2.45;
+    const head = new THREE.Mesh(headGeo, this.darkMetalMat);
+    head.position.set(0, 4.4, 0);
+    sigGroup.add(mast, head);
+
+    const greenMesh = new THREE.Mesh(lensGeo, this.darkMetalMat);
+    greenMesh.position.set(0, 4.82, -0.17);
+    const yellowMesh = new THREE.Mesh(lensGeo, this.darkMetalMat);
+    yellowMesh.position.set(0, 4.4, -0.17);
+    const redMesh = new THREE.Mesh(lensGeo, this.darkMetalMat);
+    redMesh.position.set(0, 3.98, -0.17);
+
+    const haloMat = new THREE.SpriteMaterial({
+      map: this.glowTex,
+      color: 0x22ff66,
+      transparent: true,
+      opacity: 0.5,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    disposableMats.push(haloMat);
+    const halo = new THREE.Sprite(haloMat);
+    halo.position.set(0, 4.82, -0.28);
+    halo.scale.set(1.6, 1.6, 1);
+
+    sigGroup.add(greenMesh, yellowMesh, redMesh, halo);
+    group.add(sigGroup);
+
+    const blockIdx = Math.floor(sigS / STATION_INTERVAL_M);
+    signals.push({
+      s: sigS,
+      blockIdx,
+      kind,
+      greenMesh,
+      yellowMesh,
+      redMesh,
+      halo,
+      haloMat,
+    });
+  }
+
   private buildChunkProps(
     chunkIndex: number,
     sStart: number,
@@ -770,6 +1003,7 @@ export class Environment {
     bridge: { startS: number; endS: number } | null,
     crossingS: number | null,
     group: THREE.Group,
+    signals: SignalHandle[],
     disposableGeos: THREE.BufferGeometry[],
     disposableMats: THREE.Material[],
     disposableTexs: THREE.Texture[]
@@ -783,7 +1017,7 @@ export class Environment {
     const dummy = new THREE.Object3D();
     const colorTmp = new THREE.Color();
 
-    // 1. Neem/Banyan & Palm Trees via InstancedMesh
+    // 1. Neem/Banyan & Palm Trees
     const neemPlacements: { pos: THREE.Vector3; scale: number; rot: number; tint: number }[] = [];
     const palmPlacements: { pos: THREE.Vector3; scale: number; rot: number }[] = [];
 
@@ -791,12 +1025,11 @@ export class Environment {
       if (bridge && s > bridge.startS - 24 && s < bridge.endS + 24) continue;
       if (crossingS !== null && Math.abs(s - crossingS) < 18) continue;
 
-      const blockLocal = ((s - 1800) % 2000 + 2000) % 2000;
+      const blockLocal = (((s - 1800) % 2000) + 2000) % 2000;
       const nearStation = blockLocal < 135 || blockLocal > 2000 - 135;
 
       for (const side of [-1, 1]) {
         if (rand() < 0.25) continue;
-        // Station platform sits on -right (or +right); keep +X clear near stations
         if (nearStation && side > 0) continue;
 
         const latDist = 11 + rand() * 44;
@@ -805,7 +1038,7 @@ export class Environment {
         const hillWave =
           Math.sin(s * 0.012 + ox * 0.04) * 2.8 +
           Math.cos(s * 0.021 - ox * 0.03) * 1.8;
-        const outerHill = Math.max(0, (Math.abs(ox) - 34) * 0.18);
+        const outerHill = Math.max(0, (Math.abs(ox) - 36) * 0.18);
         const y = f.position.y - 0.78 + hillWave * 0.7 + outerHill;
 
         const pos = new THREE.Vector3(
@@ -887,7 +1120,7 @@ export class Environment {
       group.add(poles);
     }
 
-    // 3. Rural Indian Village Cottages (2–3 per countryside chunk away from bridges/stations)
+    // 3. Rural Indian Village Cottages
     const houseWallGeo = new THREE.BoxGeometry(5.5, 3.2, 4.4);
     const houseRoofGeo = new THREE.ConeGeometry(4.4, 1.6, 4);
     houseRoofGeo.rotateY(Math.PI / 4);
@@ -896,7 +1129,7 @@ export class Environment {
     for (let h = 0; h < 2; h++) {
       const hs = sStart + 45 + h * 115 + rand() * 30;
       if (bridge && hs > bridge.startS - 30 && hs < bridge.endS + 30) continue;
-      const blockLocal = ((hs - 1800) % 2000 + 2000) % 2000;
+      const blockLocal = (((hs - 1800) % 2000) + 2000) % 2000;
       if (blockLocal < 145 || blockLocal > 2000 - 145) continue;
 
       const f = this.spline.sampleAt(hs);
@@ -913,50 +1146,61 @@ export class Environment {
       group.add(house, roof);
     }
 
-    // 4. Indian 3-Aspect Railway Signals (every 500 m, i.e., 1 per 2 chunks)
-    if (chunkIndex % 2 === 1) {
-      const sigS = sStart + 140;
-      const f = this.spline.sampleAt(sigS);
-      const basis = new THREE.Matrix4().makeBasis(f.right, f.up, f.tangent);
-      const sigGroup = new THREE.Group();
-      sigGroup.position
-        .copy(f.position)
-        .addScaledVector(f.right, -2.55)
-        .addScaledVector(f.up, -0.2);
-      sigGroup.quaternion.setFromRotationMatrix(basis);
-
-      const mastGeo = new THREE.CylinderGeometry(0.08, 0.1, 4.9, 8);
-      const headGeo = new THREE.BoxGeometry(0.46, 1.35, 0.34);
-      const lensGeo = new THREE.CylinderGeometry(0.11, 0.11, 0.08, 12);
-      lensGeo.rotateX(Math.PI / 2);
-      disposableGeos.push(mastGeo, headGeo, lensGeo);
-
-      const mast = new THREE.Mesh(mastGeo, this.signalPostMat);
-      mast.position.y = 2.45;
-      const head = new THREE.Mesh(headGeo, this.darkMetalMat);
-      head.position.set(0, 4.4, 0);
-      sigGroup.add(mast, head);
-
-      // Green (top), Yellow (mid), Red (bottom) 3-aspect arrangement
-      const distToNextStation = ((1800 - sigS) % 2000 + 2000) % 2000;
-      const activeAspect = distToNextStation < 550 ? 'yellow' : 'green';
-
-      const aspects: Array<{ y: number; mat: THREE.Material }> = [
-        { y: 4.82, mat: activeAspect === 'green' ? this.greenLampMat : this.darkMetalMat },
-        { y: 4.4, mat: activeAspect === 'yellow' ? this.yellowLampMat : this.darkMetalMat },
-        { y: 3.98, mat: this.redLampMat }, // faint red marker or unlit when green
-      ];
-      aspects[2].mat = this.darkMetalMat;
-
-      for (const a of aspects) {
-        const lens = new THREE.Mesh(lensGeo, a.mat);
-        lens.position.set(0, a.y, -0.17); // facing approaching trains (-Z in local frame)
-        sigGroup.add(lens);
+    // 4. Active 3-Aspect Signals (block at +620, approach at +1440, station starter at +1855)
+    const blockIdx = Math.floor(sStart / STATION_INTERVAL_M);
+    const candidateSignals: Array<{ s: number; kind: 'block' | 'approach' | 'starter' }> = [
+      { s: blockIdx * STATION_INTERVAL_M + 620, kind: 'block' },
+      { s: blockIdx * STATION_INTERVAL_M + 1440, kind: 'approach' },
+      { s: blockIdx * STATION_INTERVAL_M + 1855, kind: 'starter' },
+    ];
+    for (const cs of candidateSignals) {
+      if (cs.s >= sStart && cs.s < sEnd) {
+        this.createSignalAt(cs.s, cs.kind, group, signals, disposableGeos, disposableMats);
       }
-      group.add(sigGroup);
     }
 
-    // 5. Yellow-and-Black Kilometer Stones every 200 m
+    // 5. Curve Speed Limit Caution Boards placed before restricted curves
+    const checkStep = 65;
+    for (let s = sStart + 30; s < sEnd; s += checkStep) {
+      const fAhead = this.spline.sampleAt(s + 90);
+      const fHere = this.spline.sampleAt(s);
+      const limAhead = curvatureToSpeedLimitKmh(Math.abs(fAhead.curvature));
+      const limHere = curvatureToSpeedLimitKmh(Math.abs(fHere.curvature));
+
+      if (limAhead < 115 && limHere >= 115) {
+        const tex = createSpeedBoardTexture(limAhead);
+        const boardMat = new THREE.MeshStandardMaterial({ map: tex, roughness: 0.55 });
+        const postGeo = new THREE.CylinderGeometry(0.04, 0.04, 2.2, 6);
+        const boardGeo = new THREE.BoxGeometry(0.9, 0.9, 0.08);
+        disposableTexs.push(tex);
+        disposableMats.push(boardMat);
+        disposableGeos.push(postGeo, boardGeo);
+
+        const basis = new THREE.Matrix4().makeBasis(fHere.right, fHere.up, fHere.tangent);
+        const signGroup = new THREE.Group();
+        signGroup.position
+          .copy(fHere.position)
+          .addScaledVector(fHere.right, -2.65)
+          .addScaledVector(fHere.up, -0.2);
+        signGroup.quaternion.setFromRotationMatrix(basis);
+
+        const post = new THREE.Mesh(postGeo, this.signalPostMat);
+        post.position.y = 1.1;
+        const board = new THREE.Mesh(boardGeo, [
+          this.poleMat,
+          this.poleMat,
+          this.poleMat,
+          this.poleMat,
+          boardMat,
+          boardMat,
+        ]);
+        board.position.y = 2.1;
+        signGroup.add(post, board);
+        group.add(signGroup);
+      }
+    }
+
+    // 6. Yellow-and-Black Kilometer Stones every 200 m
     const firstKm = Math.ceil((sStart + 10) / 200) * 200;
     const postGeo = new THREE.BoxGeometry(0.14, 0.85, 0.14);
     const signGeo = new THREE.BoxGeometry(0.44, 0.44, 0.08);
@@ -998,13 +1242,85 @@ export class Environment {
     }
   }
 
-  public update(cameraPos: THREE.Vector3, trainPos: THREE.Vector3, trainS: number): void {
+  private updateSignalAspects(
+    activeStationIndex: number,
+    stationCleared: boolean
+  ): void {
+    const isNightOrRain = this.weather === 'night' || this.weather === 'rain';
+    const haloBaseOpacity = this.weather === 'night' ? 0.92 : isNightOrRain ? 0.65 : 0.35;
+
+    for (const chunk of this.chunks.values()) {
+      for (const sig of chunk.signals) {
+        let aspect: 'green' | 'yellow' | 'red' = 'green';
+        if (sig.kind === 'approach') {
+          aspect = sig.blockIdx < activeStationIndex ? 'green' : 'yellow';
+        } else if (sig.kind === 'starter') {
+          const cleared =
+            sig.blockIdx < activeStationIndex ||
+            (sig.blockIdx === activeStationIndex && stationCleared);
+          aspect = cleared ? 'green' : 'red';
+        }
+
+        sig.greenMesh.material = aspect === 'green' ? this.greenLampMat : this.darkMetalMat;
+        sig.yellowMesh.material = aspect === 'yellow' ? this.yellowLampMat : this.darkMetalMat;
+        sig.redMesh.material = aspect === 'red' ? this.redLampMat : this.darkMetalMat;
+
+        const y = aspect === 'green' ? 4.82 : aspect === 'yellow' ? 4.4 : 3.98;
+        sig.halo.position.y = y;
+        sig.haloMat.color.setHex(
+          aspect === 'green' ? 0x22ff66 : aspect === 'yellow' ? 0xffd60a : 0xff3b30
+        );
+        sig.haloMat.opacity = haloBaseOpacity;
+        sig.halo.scale.setScalar(this.weather === 'night' ? 2.2 : 1.45);
+      }
+    }
+  }
+
+  private updateRain(cameraPos: THREE.Vector3, dt: number): void {
+    if (!this.rainLines.visible) return;
+
+    this.rainLines.position.set(cameraPos.x, cameraPos.y - 8, cameraPos.z);
+
+    const dropY = 26 * dt;
+    const windX = 3.2 * dt;
+    for (let i = 0; i < RAIN_COUNT; i++) {
+      const idx = i * 6;
+      this.rainPositions[idx] -= windX;
+      this.rainPositions[idx + 1] -= dropY;
+      this.rainPositions[idx + 3] -= windX;
+      this.rainPositions[idx + 4] -= dropY;
+
+      if (this.rainPositions[idx + 1] < -4) {
+        const nx = (Math.random() - 0.5) * 56;
+        const ny = 18 + Math.random() * 8;
+        const nz = (Math.random() - 0.5) * 56;
+        this.rainPositions[idx] = nx;
+        this.rainPositions[idx + 1] = ny;
+        this.rainPositions[idx + 2] = nz;
+        this.rainPositions[idx + 3] = nx - 0.14;
+        this.rainPositions[idx + 4] = ny - 1.25;
+        this.rainPositions[idx + 5] = nz - 0.14;
+      }
+    }
+    this.rainLines.geometry.attributes.position.needsUpdate = true;
+  }
+
+  public update(
+    cameraPos: THREE.Vector3,
+    trainPos: THREE.Vector3,
+    trainS: number,
+    activeStationIndex: number,
+    stationCleared: boolean,
+    dt: number
+  ): void {
     this.updateStreaming(trainS);
+    this.updateSignalAspects(activeStationIndex, stationCleared);
+    this.updateRain(cameraPos, dt);
 
     this.skyDome.position.copy(cameraPos);
+    this.starPoints.position.copy(cameraPos);
     this.sunSprite.position.copy(cameraPos).addScaledVector(this.sunDir, 250);
 
-    // Keep shadow camera tightly centered around locomotive & leading coaches
     this.sunLight.position.set(
       trainPos.x + this.sunDir.x * 55,
       trainPos.y + this.sunDir.y * 75,

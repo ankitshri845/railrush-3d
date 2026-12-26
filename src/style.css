@@ -154,13 +154,25 @@ body,
   color: #e2e8f0;
 }
 
+.tel-stars {
+  color: #facc15 !important;
+  letter-spacing: 1px;
+}
+
+.tel-score {
+  font-size: 14px;
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+  color: #4ade80;
+}
+
 .tel-divider {
   width: 1px;
   height: 24px;
   background: rgba(255, 255, 255, 0.14);
 }
 
-/* Top Right Utility Buttons (Mute + Fullscreen) */
+/* Top Right Utility Buttons (Weather + Mute + Fullscreen) */
 .hud-top-right {
   position: absolute;
   top: max(8px, env(safe-area-inset-top));
@@ -193,7 +205,7 @@ body,
   transform: scale(0.95);
 }
 
-/* Curve Overspeed Alert */
+/* Curve Overspeed & Advisory Pills */
 .overspeed-alert {
   display: flex;
   align-items: center;
@@ -208,6 +220,39 @@ body,
   letter-spacing: 0.06em;
   box-shadow: 0 4px 16px rgba(220, 38, 38, 0.55);
   animation: pulse-warn 0.65s infinite alternate;
+}
+
+.advisory-pill {
+  padding: 4px 12px;
+  border-radius: 999px;
+  background: rgba(20, 24, 32, 0.84);
+  border: 1px solid rgba(250, 204, 21, 0.6);
+  color: #fde047;
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+}
+
+.slip-pill {
+  padding: 4px 12px;
+  border-radius: 999px;
+  background: rgba(180, 83, 9, 0.9);
+  border: 1px solid rgba(253, 186, 116, 0.7);
+  color: #fff7ed;
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.05em;
+}
+
+.toast-pill {
+  padding: 4px 12px;
+  border-radius: 999px;
+  background: rgba(22, 163, 74, 0.92);
+  border: 1px solid rgba(187, 247, 208, 0.7);
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.05em;
 }
 
 .alert-dot {
@@ -503,6 +548,12 @@ body,
   margin-bottom: 8px;
 }
 
+.banner-badge.danger {
+  background: rgba(220, 38, 38, 0.26);
+  border-color: rgba(248, 113, 113, 0.6);
+  color: #fecaca;
+}
+
 .banner-title {
   font-size: 20px;
   font-weight: 900;
@@ -525,6 +576,10 @@ body,
 
 .banner-score.success {
   color: #4ade80;
+}
+
+.banner-score.danger {
+  color: #f87171;
 }
 
 .banner-sub {
@@ -561,6 +616,25 @@ body,
   font-size: 13px;
   font-weight: 700;
   cursor: pointer;
+}
+
+/* Compact Landscape Phones */
+@media (max-width: 880px) and (orientation: landscape) {
+  .hud-top-stack {
+    left: max(12px, env(safe-area-inset-left));
+    transform: none;
+    align-items: flex-start;
+    max-width: calc(100vw - 260px);
+  }
+
+  .telemetry-pill {
+    gap: 8px;
+    padding: 5px 10px;
+  }
+
+  .tel-speed {
+    font-size: 19px;
+  }
 }
 
 /* Portrait Phone Responsive Layout */

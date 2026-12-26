@@ -1,5 +1,6 @@
 import { CameraMode } from '../camera/CameraController';
 import { TrainTelemetry } from '../physics/TrainPhysics';
+import { WeatherMode } from '../world/Environment';
 
 export interface HUDCallbacks {
   onThrottleChange: (notch: number) => void;
@@ -7,26 +8,34 @@ export interface HUDCallbacks {
   onEmergencyBrakeToggle: () => void;
   onHornHold: (held: boolean) => void;
   onToggleCamera: () => void;
+  onCycleWeather: () => WeatherMode;
   onToggleMute: () => boolean;
   onToggleFullscreen: () => void;
   onContinueRoute: () => void;
+  onResetOnTrack: () => void;
   onRestartRun: () => void;
 }
 
 /**
  * Compact, responsive mobile HUD (Landscape & Portrait):
- * - Top Center: Speed (km/h), Notch, Next Station countdown, Grade, Curve Overspeed alert
- * - Top Right: Sound Mute & Fullscreen/Landscape buttons
+ * - Top Center: Speed, Notch, Next Station countdown, Score & Stars, Curve Speed/Slip Advisories
+ * - Top Right: Weather/Time toggle (Day/Sunset/Night/Rain), Mute, Fullscreen
  * - Left: Compact Vertical Throttle Notch Slider (0–8)
  * - Right Bottom: HORN hold, CAM (CHASE / CAB / FLYBY), BRAKE hold, E-BRAKE
+ * - Station Stop & Derailment Overlays
  */
 export class HUD {
   private readonly speedEl: HTMLElement;
   private readonly notchEl: HTMLElement;
   private readonly stationNameEl: HTMLElement;
   private readonly stationEl: HTMLElement;
-  private readonly gradientEl: HTMLElement;
+  private readonly scoreEl: HTMLElement;
+  private readonly starsEl: HTMLElement;
+
   private readonly overspeedEl: HTMLElement;
+  private readonly advisoryEl: HTMLElement;
+  private readonly slipEl: HTMLElement;
+  private readonly toastEl: HTMLElement;
 
   private readonly throttleTrack: HTMLElement;
   private readonly throttleFill: HTMLElement;
@@ -38,16 +47,22 @@ export class HUD {
   private readonly brakeBtn: HTMLButtonElement;
   private readonly eBrakeBtn: HTMLButtonElement;
   private readonly camBtn: HTMLButtonElement;
+  private readonly weatherBtn: HTMLButtonElement;
   private readonly muteBtn: HTMLButtonElement;
   private readonly fsBtn: HTMLButtonElement;
 
   private readonly bannerOverlay: HTMLElement;
+  private readonly bannerBadge: HTMLElement;
   private readonly bannerTitle: HTMLElement;
   private readonly bannerStars: HTMLElement;
   private readonly bannerScore: HTMLElement;
   private readonly bannerSubtitle: HTMLElement;
+  private readonly continueBtn: HTMLButtonElement;
+  private readonly resetTrackBtn: HTMLButtonElement;
 
   private activeNotch = 0;
+  private lastToastId = 0;
+  private toastTimer = 0;
 
   constructor(container: HTMLElement, callbacks: HUDCallbacks) {
     container.innerHTML = `
@@ -74,8 +89,8 @@ export class HUD {
             </div>
             <div class="tel-divider"></div>
             <div class="tel-block">
-              <span class="tel-label">GRADE</span>
-              <span id="hud-grade" class="tel-grade">0.0%</span>
+              <span id="hud-stars" class="tel-label tel-stars">★★★</span>
+              <span id="hud-score" class="tel-score">0</span>
             </div>
           </div>
 
@@ -83,10 +98,17 @@ export class HUD {
             <span class="alert-dot"></span>
             <span id="hud-overspeed-text">CURVE OVERSPEED — REDUCE SPEED</span>
           </div>
+
+          <div id="hud-advisory" class="advisory-pill hidden"></div>
+          <div id="hud-slip" class="slip-pill hidden">⚠ WET RAIL WHEEL SLIP — EASE THROTTLE</div>
+          <div id="hud-toast" class="toast-pill hidden"></div>
         </div>
 
-        <!-- Top Right Utility Controls (Audio Mute + Fullscreen/Landscape) -->
+        <!-- Top Right Utility Controls (Weather/Time + Audio Mute + Fullscreen) -->
         <div class="hud-top-right">
+          <button id="btn-weather" class="util-btn" type="button" title="Cycle Day / Sunset / Night / Rain">
+            <span id="weather-label">☀ DAY</span>
+          </button>
           <button id="btn-mute" class="util-btn" type="button" title="Toggle Audio">
             <span id="mute-label">🔊 SFX</span>
           </button>
@@ -137,16 +159,17 @@ export class HUD {
           </button>
         </div>
 
-        <!-- Station Stop Banner -->
+        <!-- Station Stop / Derailment Modal -->
         <div id="hud-banner" class="banner-overlay hidden">
-          <div class="banner-card">
-            <div class="banner-badge">WDP-4D #40103 · 6 LHB COACHES</div>
+          <div class="banner-card" id="banner-card">
+            <div id="banner-badge" class="banner-badge">WDP-4D #40103 · 6 LHB COACHES</div>
             <h2 id="banner-title" class="banner-title">Stopped Successfully</h2>
             <div id="banner-stars" class="banner-stars">★★★</div>
             <p id="banner-score" class="banner-score success">Accuracy: 96%</p>
             <p id="banner-sub" class="banner-sub">Clean halt at ITARSI JN platform zone.</p>
             <div class="banner-actions">
               <button id="btn-continue" class="restart-btn" type="button">Continue Route →</button>
+              <button id="btn-reset-track" class="restart-btn hidden" type="button">Reset on Track</button>
               <button id="btn-restart" class="secondary-btn" type="button">Restart</button>
             </div>
           </div>
@@ -158,8 +181,13 @@ export class HUD {
     this.notchEl = container.querySelector('#hud-notch')!;
     this.stationNameEl = container.querySelector('#hud-station-name')!;
     this.stationEl = container.querySelector('#hud-station')!;
-    this.gradientEl = container.querySelector('#hud-grade')!;
+    this.scoreEl = container.querySelector('#hud-score')!;
+    this.starsEl = container.querySelector('#hud-stars')!;
+
     this.overspeedEl = container.querySelector('#hud-overspeed')!;
+    this.advisoryEl = container.querySelector('#hud-advisory')!;
+    this.slipEl = container.querySelector('#hud-slip')!;
+    this.toastEl = container.querySelector('#hud-toast')!;
 
     this.throttleTrack = container.querySelector('#throttle-track')!;
     this.throttleFill = container.querySelector('#throttle-fill')!;
@@ -179,19 +207,20 @@ export class HUD {
     this.brakeBtn = container.querySelector('#btn-brake')!;
     this.eBrakeBtn = container.querySelector('#btn-ebrake')!;
     this.camBtn = container.querySelector('#btn-cam')!;
+    this.weatherBtn = container.querySelector('#btn-weather')!;
     this.muteBtn = container.querySelector('#btn-mute')!;
     this.fsBtn = container.querySelector('#btn-fs')!;
 
     this.bannerOverlay = container.querySelector('#hud-banner')!;
+    this.bannerBadge = container.querySelector('#banner-badge')!;
     this.bannerTitle = container.querySelector('#banner-title')!;
     this.bannerStars = container.querySelector('#banner-stars')!;
     this.bannerScore = container.querySelector('#banner-score')!;
     this.bannerSubtitle = container.querySelector('#banner-sub')!;
-
-    const continueBtn = container.querySelector('#btn-continue') as HTMLButtonElement;
+    this.continueBtn = container.querySelector('#btn-continue') as HTMLButtonElement;
+    this.resetTrackBtn = container.querySelector('#btn-reset-track') as HTMLButtonElement;
     const restartBtn = container.querySelector('#btn-restart') as HTMLButtonElement;
 
-    // Vertical throttle drag
     const updateThrottleFromPointer = (clientY: number) => {
       const rect = this.throttleTrack.getBoundingClientRect();
       const pad = 14;
@@ -226,7 +255,6 @@ export class HUD {
     this.throttleTrack.addEventListener('pointerup', endThrottle);
     this.throttleTrack.addEventListener('pointercancel', endThrottle);
 
-    // Horn hold button
     const releaseHorn = (e: Event) => {
       e.preventDefault();
       this.hornBtn.classList.remove('active');
@@ -243,7 +271,6 @@ export class HUD {
     this.hornBtn.addEventListener('pointercancel', releaseHorn);
     this.hornBtn.addEventListener('lostpointercapture', releaseHorn);
 
-    // Service Brake hold button
     const releaseBrake = (e: Event) => {
       e.preventDefault();
       this.brakeBtn.classList.remove('active');
@@ -260,36 +287,43 @@ export class HUD {
     this.brakeBtn.addEventListener('pointercancel', releaseBrake);
     this.brakeBtn.addEventListener('lostpointercapture', releaseBrake);
 
-    // Emergency Brake toggle
     this.eBrakeBtn.addEventListener('pointerdown', (e) => {
       e.preventDefault();
       e.stopPropagation();
       callbacks.onEmergencyBrakeToggle();
     });
 
-    // Camera toggle (CHASE -> CAB -> FLYBY)
     this.camBtn.addEventListener('pointerdown', (e) => {
       e.preventDefault();
       e.stopPropagation();
       callbacks.onToggleCamera();
     });
 
-    // Mute toggle
+    this.weatherBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const mode = callbacks.onCycleWeather();
+      this.setWeatherLabel(mode);
+    });
+
     this.muteBtn.addEventListener('click', (e) => {
       e.stopPropagation();
       const muted = callbacks.onToggleMute();
       this.setMuteUI(muted);
     });
 
-    // Fullscreen / Landscape toggle
     this.fsBtn.addEventListener('click', (e) => {
       e.stopPropagation();
       callbacks.onToggleFullscreen();
     });
 
-    continueBtn.addEventListener('click', (e) => {
+    this.continueBtn.addEventListener('click', (e) => {
       e.stopPropagation();
       callbacks.onContinueRoute();
+    });
+
+    this.resetTrackBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      callbacks.onResetOnTrack();
     });
 
     restartBtn.addEventListener('click', (e) => {
@@ -322,6 +356,20 @@ export class HUD {
     }
   }
 
+  public setWeatherLabel(mode: WeatherMode): void {
+    const el = this.weatherBtn.querySelector('#weather-label');
+    if (el) {
+      el.textContent =
+        mode === 'day'
+          ? '☀ DAY'
+          : mode === 'sunset'
+            ? '🌅 SUNSET'
+            : mode === 'night'
+              ? '🌙 NIGHT'
+              : '🌧 RAIN';
+    }
+  }
+
   public setMuteUI(muted: boolean): void {
     const el = this.muteBtn.querySelector('#mute-label');
     if (el) {
@@ -337,11 +385,13 @@ export class HUD {
     }
   }
 
-  public update(t: TrainTelemetry): void {
+  public update(t: TrainTelemetry, dt: number): void {
     this.speedEl.textContent = String(Math.round(t.speedKmh));
     this.notchEl.textContent = t.throttleNotch === 0 ? 'IDLE' : `N${t.throttleNotch}`;
     this.notchEl.classList.toggle('active-power', t.throttleNotch > 0);
     this.stationNameEl.textContent = t.stationName;
+    this.scoreEl.textContent = String(t.score);
+    this.starsEl.textContent = '★'.repeat(t.overallStars) + '☆'.repeat(3 - t.overallStars);
 
     if (t.throttleNotch !== this.activeNotch) {
       this.setThrottleUI(t.throttleNotch);
@@ -362,10 +412,8 @@ export class HUD {
         t.distanceToStationM < 320 ? 'tel-station approaching' : 'tel-station';
     }
 
-    const g = t.slopePercent;
-    this.gradientEl.textContent = `${g > 0.05 ? '+' : ''}${g.toFixed(1)}%`;
-
-    if (t.isCurveOverspeed) {
+    // Curve overspeed warning
+    if (t.isCurveOverspeed && t.outcome === 'running') {
       this.overspeedEl.classList.remove('hidden');
       const alertText = this.overspeedEl.querySelector('#hud-overspeed-text');
       if (alertText) {
@@ -373,6 +421,38 @@ export class HUD {
       }
     } else {
       this.overspeedEl.classList.add('hidden');
+    }
+
+    // Ahead Curve Speed Limit / Phatak Crossing Horn Advisory
+    if (t.outcome === 'running' && t.distanceToCrossingM > 10 && t.distanceToCrossingM < 240) {
+      this.advisoryEl.classList.remove('hidden');
+      this.advisoryEl.textContent = `PHATAK ${Math.round(t.distanceToCrossingM)}m · BLOW HORN`;
+    } else if (t.outcome === 'running' && t.aheadCurveLimitKmh < 120) {
+      this.advisoryEl.classList.remove('hidden');
+      if (t.aheadCurveDistanceM <= 1) {
+        this.advisoryEl.textContent = `CURVE LIMIT ${t.aheadCurveLimitKmh} km/h`;
+      } else {
+        this.advisoryEl.textContent = `CURVE ${t.aheadCurveLimitKmh} km/h · ${Math.round(t.aheadCurveDistanceM)}m`;
+      }
+    } else {
+      this.advisoryEl.classList.add('hidden');
+    }
+
+    // Wet-rail wheel slip indicator
+    this.slipEl.classList.toggle('hidden', !t.isWheelSlip);
+
+    // Bonus/penalty toast
+    if (t.toastId !== this.lastToastId && t.toastText) {
+      this.lastToastId = t.toastId;
+      this.toastTimer = 2.4;
+      this.toastEl.textContent = t.toastText;
+      this.toastEl.classList.remove('hidden');
+    }
+    if (this.toastTimer > 0) {
+      this.toastTimer -= dt;
+      if (this.toastTimer <= 0) {
+        this.toastEl.classList.add('hidden');
+      }
     }
 
     this.eBrakeBtn.classList.toggle('engaged', t.emergencyBrakeActive);
@@ -383,11 +463,26 @@ export class HUD {
 
     if (t.outcome === 'stopped_success') {
       this.bannerOverlay.classList.remove('hidden');
+      this.bannerBadge.textContent = 'WDP-4D #40103 · 6 LHB COACHES';
+      this.bannerBadge.className = 'banner-badge';
       this.bannerTitle.textContent = `Stopped Successfully (${t.stopAccuracyPct}%)`;
       this.bannerStars.textContent = '★'.repeat(t.stopStars) + '☆'.repeat(3 - t.stopStars);
-      this.bannerScore.textContent = `Accuracy: ${t.stopAccuracyPct}% · Stops: ${t.stationsStoppedCount}`;
+      this.bannerScore.textContent = `Accuracy: ${t.stopAccuracyPct}% · Total Score: ${t.score}`;
       this.bannerScore.className = 'banner-score success';
       this.bannerSubtitle.textContent = `Arrived cleanly at ${t.stationName}. Throttle up or tap Continue for the next station.`;
+      this.continueBtn.classList.remove('hidden');
+      this.resetTrackBtn.classList.add('hidden');
+    } else if (t.outcome === 'derailed') {
+      this.bannerOverlay.classList.remove('hidden');
+      this.bannerBadge.textContent = 'EMERGENCY INCIDENT';
+      this.bannerBadge.className = 'banner-badge danger';
+      this.bannerTitle.textContent = 'DERAILED!';
+      this.bannerStars.textContent = '⚠';
+      this.bannerScore.textContent = `Score: ${t.score}`;
+      this.bannerScore.className = 'banner-score danger';
+      this.bannerSubtitle.textContent = t.derailReason;
+      this.continueBtn.classList.add('hidden');
+      this.resetTrackBtn.classList.remove('hidden');
     } else {
       this.bannerOverlay.classList.add('hidden');
     }

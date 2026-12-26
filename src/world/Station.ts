@@ -35,6 +35,7 @@ export class StationManager {
   private readonly lampMat: THREE.MeshBasicMaterial;
   private readonly benchMat: THREE.MeshStandardMaterial;
   private readonly boardBackMat: THREE.MeshStandardMaterial;
+  private isNightMode = false;
 
   constructor(scene: THREE.Scene, spline: TrackSpline) {
     this.scene = scene;
@@ -72,12 +73,25 @@ export class StationManager {
     this.update(190, 0);
   }
 
-  public reset(): void {
+  public setNightMode(isNight: boolean): void {
+    this.isNightMode = isNight;
+    this.lampMat.color.setHex(isNight ? 0xfff0c2 : 0xffe4a8);
+    for (const st of this.activeStations.values()) {
+      for (const m of st.disposableMats) {
+        if (m instanceof THREE.MeshStandardMaterial && m.map) {
+          m.emissive.setHex(isNight ? 0x554210 : 0x000000);
+          m.emissiveIntensity = isNight ? 0.45 : 0;
+        }
+      }
+    }
+  }
+
+  public reset(anchorS = 190): void {
     for (const st of this.activeStations.values()) {
       this.disposeStation(st);
     }
     this.activeStations.clear();
-    this.update(190, 0);
+    this.update(anchorS, 0);
   }
 
   private disposeStation(st: StationInstance): void {
@@ -166,6 +180,8 @@ export class StationManager {
       map: boardTex,
       roughness: 0.45,
       metalness: 0.1,
+      emissive: new THREE.Color(this.isNightMode ? 0x554210 : 0x000000),
+      emissiveIntensity: this.isNightMode ? 0.45 : 0,
     });
     disposableTexs.push(boardTex);
     disposableMats.push(boardFaceMat);

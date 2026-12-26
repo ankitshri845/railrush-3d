@@ -1,27 +1,42 @@
-import { StationDef, TrackSpline } from '../world/TrackSpline';
+import {
+  curvatureToSpeedLimitKmh,
+  MAX_ROUTE_SPEED_KMH,
+  StationDef,
+  TrackSpline,
+} from '../world/TrackSpline';
 
-export type RunOutcome = 'running' | 'stopped_success';
+export type RunOutcome = 'running' | 'stopped_success' | 'derailed';
 
 export interface TrainTelemetry {
   s: number;
   speedMs: number;
+  wheelSpinMs: number;
   speedKmh: number;
   throttleNotch: number;
   engineLoad: number;
   serviceBrakeHeld: boolean;
   emergencyBrakeActive: boolean;
   brakePressure: number;
+  isWetRail: boolean;
+  isWheelSlip: boolean;
   slopePercent: number;
   curvature: number;
   curveLimitKmh: number;
+  aheadCurveLimitKmh: number;
+  aheadCurveDistanceM: number;
   isCurveOverspeed: boolean;
   emitSparks: boolean;
   railJointTriggered: boolean;
+  justDerailed: boolean;
+  derailLateralSign: number;
+  derailReason: string;
   stationName: string;
   stationHindi: string;
   stationIndex: number;
+  stationCleared: boolean;
   stationsStoppedCount: number;
   distanceToStationM: number;
+  distanceToCrossingM: number;
   inStopZone: boolean;
   rollRad: number;
   bounceY: number;
@@ -30,6 +45,10 @@ export interface TrainTelemetry {
   outcome: RunOutcome;
   stopAccuracyPct: number;
   stopStars: number;
+  score: number;
+  overallStars: number;
+  toastText: string;
+  toastId: number;
 }
 
 export const START_S = 190;
@@ -37,18 +56,17 @@ export const START_S = 190;
 const MASS_KG = 369_000;
 const MAX_RAIL_POWER_W = 3_150_000; // 4,500 HP diesel-electric prime mover
 const MAX_TRACTIVE_EFFORT_N = 405_000;
-const MAX_SERVICE_BRAKE_N = 430_000; // Distributed air brakes across loco + 6 LHB coaches
+const MAX_SERVICE_BRAKE_N = 430_000;
 const EMERGENCY_BRAKE_N = 840_000;
 const GRAVITY = 9.81;
-const MAX_SPEED_KMH = 130;
 
 /**
  * Custom 1D spline train physics for WDP-4D + 6 LHB Express Coaches:
  * - 8-notch diesel-electric throttle with governor lag
- * - Distributed service & emergency air brakes
- * - Uphill/downhill ghat slope physics
- * - Centrifugal curve roll & rail-joint spring-damper suspension
- * - Endless multi-station stopping evaluation & automatic next-station progression
+ * - Distributed service & emergency air brakes (+35% stopping distance in Monsoon Rain)
+ * - Wet-rail wheel slip at low speed + high throttle
+ * - Curve speed limit lookahead, centrifugal roll, and severe overspeed derailment
+ * - Level crossing horn bonus, signal compliance, and live score/star ratings
  */
 export class TrainPhysics {
   private readonly spline: TrackSpline;
@@ -61,6 +79,7 @@ export class TrainPhysics {
   public serviceBrakeHeld = false;
   public emergencyBrakeActive = false;
   private brakePressure = 0;
+  public isWetRail = false;
 
   private rollRad = 0;
   private rollVel = 0;
@@ -73,11 +92,31 @@ export class TrainPhysics {
   private lastJointIndex = 0;
 
   private activeStationIndex = 0;
+  private stationCleared = false;
   private stationsStoppedCount = 0;
   private stopHoldTimer = 0;
+
   public outcome: RunOutcome = 'running';
   public stopAccuracyPct = 0;
   public stopStars = 0;
+
+  // Derailment & safety recovery state
+  private derailTimer = 0;
+  private derailSpeedSnapshotMs = 0;
+  private derailLateralSign = 1;
+  private derailReason = '';
+  private safeRestoreS = START_S;
+
+  // Scoring, horn bonus & penalties
+  public score = 0;
+  private complianceAccum = 0;
+  private overspeedPenaltyCooldown = 0;
+  private penaltyCount = 0;
+  private lastHornCrossingS = -1;
+  private lastCheckedStarterIdx = -1;
+  private toastText = '';
+  private toastId = 0;
+  private simTime = 0;
 
   constructor(spline: TrackSpline) {
     this.spline = spline;
@@ -102,16 +141,68 @@ export class TrainPhysics {
     this.pitchVel = 0;
     this.lastJointIndex = Math.floor(START_S / 13);
     this.activeStationIndex = 0;
+    this.stationCleared = false;
     this.stationsStoppedCount = 0;
     this.stopHoldTimer = 0;
     this.outcome = 'running';
     this.stopAccuracyPct = 0;
     this.stopStars = 0;
+    this.derailTimer = 0;
+    this.derailSpeedSnapshotMs = 0;
+    this.derailLateralSign = 1;
+    this.derailReason = '';
+    this.safeRestoreS = START_S;
+    this.score = 0;
+    this.complianceAccum = 0;
+    this.overspeedPenaltyCooldown = 0;
+    this.penaltyCount = 0;
+    this.lastHornCrossingS = -1;
+    this.lastCheckedStarterIdx = -1;
+    this.toastText = '';
+    this.toastId = 0;
+    this.simTime = 0;
+  }
+
+  /**
+   * Restores the train cleanly back onto the spline before the curve where it derailed.
+   */
+  public resetOnTrack(): number {
+    this.s = Math.max(START_S, this.safeRestoreS);
+    this.spline.ensureWindow(this.s);
+    this.speedMs = 0;
+    this.throttleNotch = 0;
+    this.engineLoad = 0;
+    this.serviceBrakeHeld = false;
+    this.emergencyBrakeActive = false;
+    this.brakePressure = 0;
+    this.rollRad = 0;
+    this.rollVel = 0;
+    this.bounceY = 0;
+    this.bounceVel = 0;
+    this.swayX = 0;
+    this.swayVel = 0;
+    this.pitchRad = 0;
+    this.pitchVel = 0;
+    this.derailTimer = 0;
+    this.derailReason = '';
+    this.outcome = 'running';
+    this.pushToast('RERAILED SAFELY ON TRACK');
+    return this.s;
+  }
+
+  private pushToast(text: string): void {
+    this.toastText = text;
+    this.toastId++;
+  }
+
+  public setWetRail(wet: boolean): void {
+    this.isWetRail = wet;
   }
 
   public continueToNextStation(): void {
     if (this.outcome === 'stopped_success') {
       this.activeStationIndex++;
+      this.stationCleared = false;
       this.outcome = 'running';
       this.stopHoldTimer = 0;
       this.emergencyBrakeActive = false;
@@ -119,6 +210,7 @@ export class TrainPhysics {
   }
 
   public setThrottle(notch: number): void {
+    if (this.outcome === 'derailed') return;
     const clamped = Math.max(0, Math.min(8, Math.round(notch)));
     this.throttleNotch = clamped;
     if (clamped > 0 && this.outcome === 'stopped_success') {
@@ -134,15 +226,76 @@ export class TrainPhysics {
   }
 
   public toggleEmergencyBrake(): void {
+    if (this.outcome === 'derailed') return;
     this.emergencyBrakeActive = !this.emergencyBrakeActive;
     if (this.emergencyBrakeActive) {
       this.throttleNotch = 0;
     }
   }
 
+  public recordHorn(held: boolean): void {
+    if (!held || this.outcome !== 'running') return;
+    const nextCrossS = TrackSpline.getNextLevelCrossing(this.s);
+    const dist = nextCrossS - this.s;
+    if (dist >= -10 && dist <= 260 && this.lastHornCrossingS !== nextCrossS) {
+      this.lastHornCrossingS = nextCrossS;
+      this.score += 150;
+      this.pushToast('+150 PTS · PHATAK HORN BONUS');
+    }
+  }
+
   public step(dtRaw: number): TrainTelemetry {
     const dt = Math.min(dtRaw, 0.05);
+    this.simTime += dt;
     this.spline.ensureWindow(this.s);
+
+    if (this.outcome === 'derailed') {
+      const f = this.spline.sampleAt(this.s);
+      return {
+        s: this.s,
+        speedMs: 0,
+        wheelSpinMs: 0,
+        speedKmh: 0,
+        throttleNotch: 0,
+        engineLoad: 0,
+        serviceBrakeHeld: false,
+        emergencyBrakeActive: false,
+        brakePressure: 0,
+        isWetRail: this.isWetRail,
+        isWheelSlip: false,
+        slopePercent: f.slope * 100,
+        curvature: f.curvature,
+        curveLimitKmh: curvatureToSpeedLimitKmh(Math.abs(f.curvature)),
+        aheadCurveLimitKmh: MAX_ROUTE_SPEED_KMH,
+        aheadCurveDistanceM: 0,
+        isCurveOverspeed: true,
+        emitSparks: false,
+        railJointTriggered: false,
+        justDerailed: false,
+        derailLateralSign: this.derailLateralSign,
+        derailReason: this.derailReason,
+        stationName: TrackSpline.getStationByIndex(this.activeStationIndex).english,
+        stationHindi: TrackSpline.getStationByIndex(this.activeStationIndex).hindi,
+        stationIndex: this.activeStationIndex,
+        stationCleared: this.stationCleared,
+        stationsStoppedCount: this.stationsStoppedCount,
+        distanceToStationM: TrackSpline.getStationByIndex(this.activeStationIndex).s - this.s,
+        distanceToCrossingM: TrackSpline.getNextLevelCrossing(this.s) - this.s,
+        inStopZone: false,
+        rollRad: this.rollRad,
+        bounceY: this.bounceY,
+        swayX: this.swayX,
+        pitchRad: this.pitchRad,
+        outcome: 'derailed',
+        stopAccuracyPct: this.stopAccuracyPct,
+        stopStars: this.stopStars,
+        score: this.score,
+        overallStars: this.computeOverallStars(),
+        toastText: this.toastText,
+        toastId: this.toastId,
+      };
+    }
+
     const frame = this.spline.sampleAt(this.s);
 
     // 1. Governor load & brake pressure dynamics
@@ -162,26 +315,43 @@ export class TrainPhysics {
       this.brakePressure = Math.max(0, this.brakePressure - dt * 1.55);
     }
 
-    // 2. Longitudinal forces (Traction, Resistance, Slope, Braking)
+    // 2. Wet-Rail Wheel Slip & Longitudinal Forces
+    const speedKmhPre = this.speedMs * 3.6;
+    const isWheelSlip =
+      this.isWetRail &&
+      this.outcome === 'running' &&
+      !this.serviceBrakeHeld &&
+      !this.emergencyBrakeActive &&
+      this.throttleNotch >= 5 &&
+      speedKmhPre < 40;
+
     let tractiveForce = 0;
     if (this.engineLoad > 0.002 && !this.serviceBrakeHeld && !this.emergencyBrakeActive) {
       const notchPower = MAX_RAIL_POWER_W * this.engineLoad;
       const notchMaxTraction = MAX_TRACTIVE_EFFORT_N * (0.24 + 0.76 * (this.throttleNotch / 8));
       const vEff = Math.max(this.speedMs, 2.0);
       tractiveForce = Math.min(notchMaxTraction, notchPower / vEff);
+      if (isWheelSlip) {
+        const slipMod = 0.54 + 0.14 * Math.sin(this.simTime * 22);
+        tractiveForce *= slipMod;
+      }
     }
 
-    // Davis rolling resistance + aerodynamic drag for loco + 6 LHB coaches
+    const wheelSpinMs = isWheelSlip
+      ? this.speedMs + (this.throttleNotch - 3.5) * 2.1
+      : this.speedMs;
+
     const rollingRes =
       this.speedMs > 0.01 ? MASS_KG * GRAVITY * (0.0014 + 0.000032 * this.speedMs) : 0;
     const aeroDrag = 0.5 * 1.225 * 11.2 * 1.35 * this.speedMs * this.speedMs;
-
-    // Uphill/downhill slope gravity component
     const slopeForce = -MASS_KG * GRAVITY * frame.slope;
 
-    const brakeForce = this.emergencyBrakeActive
-      ? EMERGENCY_BRAKE_N
-      : MAX_SERVICE_BRAKE_N * this.brakePressure;
+    // Wet rails in Monsoon Rain reduce brake friction (~35% longer braking distance)
+    const wetBrakeFactor = this.isWetRail ? 0.74 : 1.0;
+    const brakeForce =
+      (this.emergencyBrakeActive
+        ? EMERGENCY_BRAKE_N
+        : MAX_SERVICE_BRAKE_N * this.brakePressure) * wetBrakeFactor;
 
     const drivePlusSlope = tractiveForce + slopeForce;
     const resistingMag = rollingRes + aeroDrag + brakeForce;
@@ -198,7 +368,7 @@ export class TrainPhysics {
       this.speedMs = Math.max(0, this.speedMs + (netForce / MASS_KG) * dt);
     }
 
-    const maxMs = MAX_SPEED_KMH / 3.6;
+    const maxMs = MAX_ROUTE_SPEED_KMH / 3.6;
     if (this.speedMs > maxMs) {
       this.speedMs = maxMs;
     }
@@ -207,14 +377,34 @@ export class TrainPhysics {
     const updatedFrame = this.spline.sampleAt(this.s);
     const speedKmh = this.speedMs * 3.6;
 
-    // 3. Curve limit & overspeed detection
+    // 3. Curve speed limit, ahead warning & derailment check
     const absKappa = Math.abs(updatedFrame.curvature);
-    let curveLimitKmh = MAX_SPEED_KMH;
-    if (absKappa > 0.0012) {
-      const safeMs = Math.sqrt(0.95 / absKappa);
-      curveLimitKmh = Math.min(MAX_SPEED_KMH, Math.max(45, Math.round((safeMs * 3.6) / 5) * 5));
-    }
+    const curveLimitKmh = curvatureToSpeedLimitKmh(absKappa);
     const isCurveOverspeed = absKappa > 0.0014 && speedKmh > curveLimitKmh + 1.5;
+
+    if (!isCurveOverspeed && absKappa < 0.0012 && this.s - this.safeRestoreS > 140) {
+      this.safeRestoreS = Math.max(START_S, this.s - 60);
+    }
+
+    const aheadCurve = this.spline.getAheadCurveInfo(this.s, 260);
+
+    let justDerailed = false;
+    if (absKappa > 0.0014 && speedKmh > curveLimitKmh + 22) {
+      const severity = speedKmh > curveLimitKmh + 34 ? 2.4 : 1.0;
+      this.derailTimer += dt * severity;
+      if (this.derailTimer >= 0.58) {
+        this.outcome = 'derailed';
+        justDerailed = true;
+        this.derailSpeedSnapshotMs = this.speedMs;
+        this.derailLateralSign = updatedFrame.curvature >= 0 ? -1 : 1;
+        this.derailReason = `Derailed at ${Math.round(speedKmh)} km/h in ${curveLimitKmh} km/h curve!`;
+        this.throttleNotch = 0;
+        this.score = Math.max(0, this.score - 200);
+        this.penaltyCount++;
+      }
+    } else {
+      this.derailTimer = Math.max(0, this.derailTimer - dt * 1.4);
+    }
 
     // 4. Centrifugal Curve Roll & Rail-Joint Suspension
     const lateralAccel = this.speedMs * this.speedMs * updatedFrame.curvature;
@@ -250,17 +440,50 @@ export class TrainPhysics {
     this.pitchVel += ((targetPitch - this.pitchRad) * 34 - this.pitchVel * 8.5) * dt;
     this.pitchRad += this.pitchVel * dt;
 
-    // 5. Endless Multi-Station Progression & Stop Evaluation
+    // 5. Scoring & Signal Compliance
+    if (this.outcome === 'running') {
+      if (isCurveOverspeed) {
+        this.overspeedPenaltyCooldown -= dt;
+        if (this.overspeedPenaltyCooldown <= 0) {
+          this.overspeedPenaltyCooldown = 2.0;
+          this.score = Math.max(0, this.score - 25);
+          this.penaltyCount++;
+          this.pushToast('-25 PTS · CURVE OVERSPEED');
+        }
+      } else if (speedKmh > 25) {
+        this.complianceAccum += dt * 8;
+        if (this.complianceAccum >= 8) {
+          this.score += Math.floor(this.complianceAccum);
+          this.complianceAccum %= 1;
+        }
+      }
+    }
+
+    // 6. Endless Multi-Station Progression, Starter Signal & Stop Evaluation
     let station: StationDef = TrackSpline.getStationByIndex(this.activeStationIndex);
-    // Automatically track next upcoming station if player passes without stopping
+
+    // Check passing starter signal at station.s + 55 without stopping
+    if (
+      this.s > station.s + 55 &&
+      !this.stationCleared &&
+      this.lastCheckedStarterIdx !== this.activeStationIndex
+    ) {
+      this.lastCheckedStarterIdx = this.activeStationIndex;
+      this.score = Math.max(0, this.score - 50);
+      this.penaltyCount++;
+      this.pushToast(`MISSED ${station.english} · -50 PTS`);
+    }
+
     if (this.s > station.stopEndS + 42) {
       this.activeStationIndex++;
+      this.stationCleared = false;
       station = TrackSpline.getStationByIndex(this.activeStationIndex);
       this.stopHoldTimer = 0;
     }
 
     const inStopZone = this.s >= station.stopStartS && this.s <= station.stopEndS;
     const distanceToStationM = station.s - this.s;
+    const distanceToCrossingM = TrackSpline.getNextLevelCrossing(this.s) - this.s;
 
     if (this.outcome === 'running') {
       if (inStopZone && speedKmh < 0.45) {
@@ -268,11 +491,15 @@ export class TrainPhysics {
         if (this.stopHoldTimer >= 0.45) {
           this.speedMs = 0;
           this.outcome = 'stopped_success';
+          this.stationCleared = true;
           this.stationsStoppedCount++;
           const halfZone = (station.stopEndS - station.stopStartS) * 0.5;
           const err = Math.abs(this.s - station.s);
           this.stopAccuracyPct = Math.round(Math.max(60, 100 - (err / halfZone) * 36));
           this.stopStars = this.stopAccuracyPct >= 90 ? 3 : this.stopAccuracyPct >= 75 ? 2 : 1;
+          const bonus = Math.round(300 + this.stopAccuracyPct * 2);
+          this.score += bonus;
+          this.pushToast(`+${bonus} PTS · ${station.english} STOP!`);
         }
       } else {
         this.stopHoldTimer = 0;
@@ -280,28 +507,40 @@ export class TrainPhysics {
     }
 
     const emitSparks =
-      (this.emergencyBrakeActive && speedKmh > 3) || (isCurveOverspeed && speedKmh > 12);
+      (this.emergencyBrakeActive && speedKmh > 3) ||
+      (isCurveOverspeed && speedKmh > 12) ||
+      isWheelSlip;
 
     return {
       s: this.s,
-      speedMs: this.speedMs,
+      speedMs: justDerailed ? this.derailSpeedSnapshotMs : this.speedMs,
+      wheelSpinMs,
       speedKmh,
       throttleNotch: this.throttleNotch,
       engineLoad: this.engineLoad,
       serviceBrakeHeld: this.serviceBrakeHeld,
       emergencyBrakeActive: this.emergencyBrakeActive,
       brakePressure: this.brakePressure,
+      isWetRail: this.isWetRail,
+      isWheelSlip,
       slopePercent: updatedFrame.slope * 100,
       curvature: updatedFrame.curvature,
       curveLimitKmh,
+      aheadCurveLimitKmh: aheadCurve.limitKmh,
+      aheadCurveDistanceM: aheadCurve.distanceM,
       isCurveOverspeed,
       emitSparks,
       railJointTriggered,
+      justDerailed,
+      derailLateralSign: this.derailLateralSign,
+      derailReason: this.derailReason,
       stationName: station.english,
       stationHindi: station.hindi,
       stationIndex: this.activeStationIndex,
+      stationCleared: this.stationCleared,
       stationsStoppedCount: this.stationsStoppedCount,
       distanceToStationM,
+      distanceToCrossingM,
       inStopZone,
       rollRad: this.rollRad,
       bounceY: this.bounceY,
@@ -310,6 +549,16 @@ export class TrainPhysics {
       outcome: this.outcome,
       stopAccuracyPct: this.stopAccuracyPct,
       stopStars: this.stopStars,
+      score: this.score,
+      overallStars: this.computeOverallStars(),
+      toastText: this.toastText,
+      toastId: this.toastId,
     };
+  }
+
+  private computeOverallStars(): number {
+    if (this.outcome === 'derailed') return 1;
+    const base = 3 - Math.min(2, Math.floor(this.penaltyCount / 2));
+    return Math.max(1, Math.min(3, base));
   }
 }

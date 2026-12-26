@@ -94,16 +94,14 @@ export function createConcreteTexture(): THREE.CanvasTexture {
 }
 
 /**
- * Vibrant Indian countryside patchwork procedural texture:
- * lush green paddy/wheat fields, golden mustard/harvest plots, red-ochre dirt paths,
- * and grassy verge texture.
+ * Organic Indian countryside procedural texture (seamless 1024x1024):
+ * Irregular multi-scale Voronoi-jittered farm plots (paddy green, golden harvest,
+ * grassland, tilled alluvial soil) with soft grassy bunds and subtle soil/grass grain
+ * (zero artificial checkerboard grid).
  */
 export function createTerrainTexture(): THREE.CanvasTexture {
-  const [canvas, ctx] = makeCanvas(1024, 1024);
-
-  // Base vibrant meadow green
-  ctx.fillStyle = '#5c8f3b';
-  ctx.fillRect(0, 0, 1024, 1024);
+  const size = 1024;
+  const [canvas, ctx] = makeCanvas(size, size);
 
   let seed = 9001;
   const rand = () => {
@@ -111,65 +109,105 @@ export function createTerrainTexture(): THREE.CanvasTexture {
     return (seed - 1) / 2147483646;
   };
 
-  // Agricultural patchwork plots (paddy green, golden mustard, fresh grass, tilled soil)
-  const plotPalette = [
-    '#4f8c33', // lush paddy green
-    '#66a13c', // sunlit crop green
-    '#dfb42b', // golden mustard field
-    '#c79b2c', // harvest wheat gold
-    '#749c44', // grassy pasture
-    '#876745', // freshly tilled soil
-    '#55813a', // deep field green
+  // Generate 22 seamless wrapped field centers
+  const fieldColors: Array<[number, number, number]> = [
+    [76, 128, 52],   // lush paddy green
+    [92, 142, 58],   // bright crop green
+    [66, 108, 44],   // deep neem meadow
+    [168, 152, 68],  // wheat harvest
+    [194, 166, 56],  // golden mustard
+    [114, 134, 66],  // olive pasture
+    [122, 102, 72],  // warm soil fallow
+    [82, 122, 58],   // grassy turf
   ];
 
-  const grid = 6;
-  const cell = 1024 / grid;
-  for (let gx = 0; gx < grid; gx++) {
-    for (let gy = 0; gy < grid; gy++) {
-      const col = plotPalette[(gx * 5 + gy * 3 + Math.floor(rand() * 3)) % plotPalette.length];
-      ctx.fillStyle = col;
-      ctx.fillRect(gx * cell + 3, gy * cell + 3, cell - 6, cell - 6);
+  const seeds: Array<{ x: number; y: number; col: [number, number, number]; angle: number }> = [];
+  for (let i = 0; i < 22; i++) {
+    seeds.push({
+      x: rand() * size,
+      y: rand() * size,
+      col: fieldColors[i % fieldColors.length],
+      angle: rand() * Math.PI,
+    });
+  }
 
-      // Subtle crop plow rows inside each field plot
-      ctx.strokeStyle = 'rgba(255, 255, 230, 0.09)';
-      ctx.lineWidth = 2;
-      const horizontal = (gx + gy) % 2 === 0;
-      for (let line = 10; line < cell - 8; line += 10) {
-        ctx.beginPath();
-        if (horizontal) {
-          ctx.moveTo(gx * cell + 6, gy * cell + line);
-          ctx.lineTo((gx + 1) * cell - 6, gy * cell + line);
-        } else {
-          ctx.moveTo(gx * cell + line, gy * cell + 6);
-          ctx.lineTo(gx * cell + line, (gy + 1) * cell - 6);
+  // Render at 256x256 pixel grid and upscale smoothly for fast seamless organic fields
+  const lowSize = 256;
+  const [lowCanvas, lowCtx] = makeCanvas(lowSize, lowSize);
+  const img = lowCtx.createImageData(lowSize, lowSize);
+  const data = img.data;
+  const scale = size / lowSize;
+
+  for (let py = 0; py < lowSize; py++) {
+    const wy = py * scale;
+    for (let px = 0; px < lowSize; px++) {
+      const wx = px * scale;
+      // Domain warp so field borders curve gently and naturally
+      const warpX =
+        wx + Math.sin(wy * 0.018) * 18 + Math.cos((wx + wy) * 0.011) * 12;
+      const warpY =
+        wy + Math.cos(wx * 0.018) * 18 + Math.sin((wx - wy) * 0.011) * 12;
+
+      let d1 = 1e9;
+      let d2 = 1e9;
+      let bestIdx = 0;
+
+      for (let i = 0; i < seeds.length; i++) {
+        let dx = Math.abs(warpX - seeds[i].x);
+        let dy = Math.abs(warpY - seeds[i].y);
+        if (dx > size * 0.5) dx = size - dx;
+        if (dy > size * 0.5) dy = size - dy;
+        const d = Math.sqrt(dx * dx + dy * dy);
+        if (d < d1) {
+          d2 = d1;
+          d1 = d;
+          bestIdx = i;
+        } else if (d < d2) {
+          d2 = d;
         }
-        ctx.stroke();
       }
 
-      // Grassy earthen bunds (medh) separating Indian farm fields
-      ctx.strokeStyle = '#6c7c3e';
-      ctx.lineWidth = 6;
-      ctx.strokeRect(gx * cell, gy * cell, cell, cell);
+      const field = seeds[bestIdx];
+      const edgeDist = d2 - d1;
+      // Soft grassy bund transition along field borders
+      const bundBlend = edgeDist < 18 ? 1 - edgeDist / 18 : 0;
+
+      // Subtle plow stripe & organic noise modulation inside each field
+      const rotProj =
+        wx * Math.cos(field.angle) + wy * Math.sin(field.angle);
+      const stripe = Math.sin(rotProj * 0.24) * 5;
+      const noise = (Math.sin(wx * 0.09 + wy * 0.07) + Math.cos(wx * 0.14 - wy * 0.11)) * 4;
+
+      let r = field.col[0] + stripe + noise;
+      let g = field.col[1] + stripe + noise;
+      let b = field.col[2] + stripe * 0.6 + noise * 0.6;
+
+      // Blend toward soft grassy earth bund at field perimeter
+      r = r * (1 - bundBlend * 0.55) + 98 * (bundBlend * 0.55);
+      g = g * (1 - bundBlend * 0.55) + 114 * (bundBlend * 0.55);
+      b = b * (1 - bundBlend * 0.55) + 64 * (bundBlend * 0.55);
+
+      const idx = (py * lowSize + px) * 4;
+      data[idx] = Math.max(0, Math.min(255, r));
+      data[idx + 1] = Math.max(0, Math.min(255, g));
+      data[idx + 2] = Math.max(0, Math.min(255, b));
+      data[idx + 3] = 255;
     }
   }
 
-  // Winding rural dirt footpath across the fields
-  ctx.strokeStyle = '#a47c52';
-  ctx.lineWidth = 14;
-  ctx.lineCap = 'round';
-  ctx.beginPath();
-  ctx.moveTo(0, 340);
-  ctx.bezierCurveTo(320, 310, 680, 420, 1024, 340);
-  ctx.stroke();
+  lowCtx.putImageData(img, 0, 0);
+  ctx.imageSmoothingEnabled = true;
+  ctx.drawImage(lowCanvas, 0, 0, size, size);
 
-  // Organic grass/wildflower stipples for rich ground detail
-  for (let i = 0; i < 3200; i++) {
-    const x = rand() * 1024;
-    const y = rand() * 1024;
-    const r = 2 + rand() * 7;
-    ctx.fillStyle = rand() > 0.35 ? 'rgba(92, 148, 52, 0.24)' : 'rgba(225, 190, 70, 0.2)';
+  // Subtle organic wild grass / soil texture speckles across the full 1024x1024 canvas
+  for (let i = 0; i < 4200; i++) {
+    const x = rand() * size;
+    const y = rand() * size;
+    const rad = 2 + rand() * 8;
+    ctx.fillStyle =
+      rand() > 0.4 ? 'rgba(84, 126, 52, 0.14)' : 'rgba(182, 160, 74, 0.12)';
     ctx.beginPath();
-    ctx.arc(x, y, r, 0, Math.PI * 2);
+    ctx.arc(x, y, rad, 0, Math.PI * 2);
     ctx.fill();
   }
 
@@ -609,14 +647,82 @@ export function createLHBRearXTexture(): THREE.CanvasTexture {
   return tex;
 }
 
+export function createLHBCoachEmissiveTexture(): THREE.CanvasTexture {
+  const [canvas, ctx] = makeCanvas(1024, 256);
+  ctx.fillStyle = '#000000';
+  ctx.fillRect(0, 0, 1024, 256);
+
+  // Warm interior lights for end doors
+  ctx.fillStyle = '#ffd584';
+  for (const dx of [17, 959]) {
+    ctx.fillRect(dx + 11, 81, 26, 59);
+  }
+
+  // Warm glowing passenger windows for Night Mode
+  const startX = 93;
+  const stepX = 85;
+  for (let i = 0; i < 10; i++) {
+    const wx = startX + i * stepX;
+    // Slight cabin-to-cabin variation (dimmer sleeping berth vs bright compartment)
+    ctx.fillStyle = i % 3 === 1 ? '#e2a854' : '#ffda8e';
+    ctx.fillRect(wx + 2, 82, 61, 61);
+  }
+
+  const tex = finalizeTexture(canvas, 1, 1, true);
+  tex.wrapS = THREE.ClampToEdgeWrapping;
+  tex.wrapT = THREE.ClampToEdgeWrapping;
+  return tex;
+}
+
+export function createSpeedBoardTexture(limitKmh: number): THREE.CanvasTexture {
+  const [canvas, ctx] = makeCanvas(256, 256);
+  ctx.fillStyle = '#facc15';
+  ctx.fillRect(0, 0, 256, 256);
+
+  ctx.strokeStyle = '#141414';
+  ctx.lineWidth = 14;
+  ctx.strokeRect(10, 10, 236, 236);
+
+  ctx.fillStyle = '#141414';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.font = 'bold 34px Arial, sans-serif';
+  ctx.fillText('CURVE', 128, 58);
+
+  ctx.font = '900 104px "Arial Black", Arial, sans-serif';
+  ctx.fillText(String(limitKmh), 128, 152);
+
+  ctx.font = 'bold 26px Arial, sans-serif';
+  ctx.fillText('KM/H', 128, 214);
+
+  const tex = finalizeTexture(canvas, 1, 1, true);
+  tex.wrapS = THREE.ClampToEdgeWrapping;
+  tex.wrapT = THREE.ClampToEdgeWrapping;
+  return tex;
+}
+
 export function createSmokeParticleTexture(): THREE.CanvasTexture {
   const [canvas, ctx] = makeCanvas(128, 128);
-  const grad = ctx.createRadialGradient(64, 64, 6, 64, 64, 60);
-  grad.addColorStop(0, 'rgba(32, 32, 35, 0.95)');
-  grad.addColorStop(0.45, 'rgba(46, 46, 50, 0.62)');
-  grad.addColorStop(1, 'rgba(60, 60, 64, 0)');
-  ctx.fillStyle = grad;
-  ctx.fillRect(0, 0, 128, 128);
+  ctx.clearRect(0, 0, 128, 128);
+
+  // Soft overlapping wispy lobes for organic diesel exhaust stream (no hard dark circles)
+  const puffs = [
+    { x: 64, y: 64, r: 54, a: 0.44 },
+    { x: 50, y: 58, r: 40, a: 0.32 },
+    { x: 78, y: 60, r: 38, a: 0.3 },
+    { x: 62, y: 74, r: 42, a: 0.28 },
+  ];
+
+  for (const p of puffs) {
+    const grad = ctx.createRadialGradient(p.x, p.y, 2, p.x, p.y, p.r);
+    grad.addColorStop(0, `rgba(115, 118, 124, ${p.a})`);
+    grad.addColorStop(0.45, `rgba(105, 108, 114, ${p.a * 0.52})`);
+    grad.addColorStop(1, 'rgba(95, 98, 104, 0)');
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
+    ctx.fill();
+  }
 
   const tex = new THREE.CanvasTexture(canvas);
   tex.colorSpace = THREE.SRGBColorSpace;

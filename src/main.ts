@@ -6,11 +6,12 @@ import { START_S, TrainPhysics } from './physics/TrainPhysics';
 import { LHBTrainRake } from './train/LHBCoach';
 import { BOGIE_PIVOT_OFFSET, WDP4D } from './train/WDP4D';
 import { HUD } from './ui/HUD';
-import { Environment } from './world/Environment';
+import { Environment, WeatherMode } from './world/Environment';
 import { StationManager } from './world/Station';
 import { TrackSpline } from './world/TrackSpline';
 
 const WORLD_UP = new THREE.Vector3(0, 1, 0);
+const WEATHER_ORDER: WeatherMode[] = ['day', 'sunset', 'night', 'rain'];
 
 function bootstrap(): void {
   const canvas = document.getElementById('sim-canvas') as HTMLCanvasElement;
@@ -30,7 +31,6 @@ function bootstrap(): void {
 
   const scene = new THREE.Scene();
 
-  // camera.far = 300 paired with warm golden-hour FogExp2
   const camera = new THREE.PerspectiveCamera(
     58,
     window.innerWidth / Math.max(1, window.innerHeight),
@@ -48,6 +48,23 @@ function bootstrap(): void {
   const physics = new TrainPhysics(spline);
   const sound = new SoundEngine();
   const camCtrl = new CameraController(canvas);
+
+  let weatherIdx = 0;
+
+  const applyWeatherMode = (mode: WeatherMode) => {
+    environment.setWeatherMode(mode);
+    const isNight = mode === 'night';
+    const isRain = mode === 'rain';
+    const headlightLevel = isNight ? 1.0 : mode === 'sunset' || isRain ? 0.45 : 0.0;
+
+    loco.setHeadlightIntensity(headlightLevel);
+    lhbRake.setNightMode(isNight ? 1.0 : 0.0);
+    stationManager.setNightMode(isNight);
+    physics.setWetRail(isRain);
+    sound.setRainAmbient(isRain);
+  };
+
+  applyWeatherMode('day');
 
   const unlockAudio = () => sound.unlock();
   window.addEventListener('pointerdown', unlockAudio, { passive: true });
@@ -71,14 +88,32 @@ function bootstrap(): void {
     }
   };
 
-  const resetAll = () => {
-    spline.reset();
-    physics.reset();
-    environment.reset();
-    stationManager.reset();
-    lhbRake.reset(START_S);
+  // Derailment rigid-body state for WDP-4D locomotive
+  const locoDerailVel = new THREE.Vector3();
+  const locoDerailAngVel = new THREE.Vector3();
+  let derailGroundY = 0;
+  const derailDq = new THREE.Quaternion();
+  const derailEuler = new THREE.Euler();
+
+  const snapTrainOnTrack = (anchorS: number) => {
+    locoDerailVel.set(0, 0, 0);
+    locoDerailAngVel.set(0, 0, 0);
+    environment.reset(anchorS);
+    stationManager.reset(anchorS);
+    lhbRake.reset(anchorS);
     hud.setThrottleUI(0);
     camCtrl.resetView();
+  };
+
+  const resetAll = () => {
+    spline.reset(START_S);
+    physics.reset();
+    snapTrainOnTrack(START_S);
+  };
+
+  const resetOnTrack = () => {
+    const restoredS = physics.resetOnTrack();
+    snapTrainOnTrack(restoredS);
   };
 
   const hud = new HUD(hudRoot, {
@@ -94,10 +129,20 @@ function bootstrap(): void {
       sound.unlock();
       physics.toggleEmergencyBrake();
     },
-    onHornHold: (held) => sound.setHorn(held),
+    onHornHold: (held) => {
+      sound.setHorn(held);
+      physics.recordHorn(held);
+    },
     onToggleCamera: () => {
       const mode = camCtrl.toggleMode();
       hud.setCameraLabel(mode);
+    },
+    onCycleWeather: () => {
+      sound.unlock();
+      weatherIdx = (weatherIdx + 1) % WEATHER_ORDER.length;
+      const mode = WEATHER_ORDER[weatherIdx];
+      applyWeatherMode(mode);
+      return mode;
     },
     onToggleMute: () => {
       sound.unlock();
@@ -107,6 +152,7 @@ function bootstrap(): void {
       void toggleFullscreenLandscape();
     },
     onContinueRoute: () => physics.continueToNextStation(),
+    onResetOnTrack: resetOnTrack,
     onRestartRun: resetAll,
   });
 
@@ -126,12 +172,18 @@ function bootstrap(): void {
       physics.toggleEmergencyBrake();
     } else if (e.key === 'h' || e.key === 'H') {
       sound.setHorn(true);
+      physics.recordHorn(true);
     } else if (e.key === 'm' || e.key === 'M') {
       const muted = sound.toggleMute();
       hud.setMuteUI(muted);
     } else if (e.key === 'c' || e.key === 'C') {
       const mode = camCtrl.toggleMode();
       hud.setCameraLabel(mode);
+    } else if (e.key === 'v' || e.key === 'V') {
+      weatherIdx = (weatherIdx + 1) % WEATHER_ORDER.length;
+      const mode = WEATHER_ORDER[weatherIdx];
+      applyWeatherMode(mode);
+      hud.setWeatherLabel(mode);
     } else if (e.key === 'r' || e.key === 'R') {
       resetAll();
     }
@@ -171,7 +223,8 @@ function bootstrap(): void {
   const bodyUp = new THREE.Vector3();
   const bodyBasis = new THREE.Matrix4();
   const invRootQuat = new THREE.Quaternion();
-  const localBogieTan = new THREE.Vector3();
+  const bogieBasis = new THREE.Matrix4();
+  const bogieWorldQuat = new THREE.Quaternion();
 
   let lastTime = performance.now();
   let elapsed = 0;
@@ -184,46 +237,101 @@ function bootstrap(): void {
 
     const telemetry = physics.step(dt);
 
-    // 1. Sample front & rear bogie pivots for WDP-4D
-    spline.sampleInto(telemetry.s + BOGIE_PIVOT_OFFSET, fPos, fTan, fRight, fUp);
-    spline.sampleInto(telemetry.s - BOGIE_PIVOT_OFFSET, rPos, rTan, rRight, rUp);
+    if (telemetry.justDerailed) {
+      const fwd = new THREE.Vector3(0, 0, 1).applyQuaternion(loco.root.quaternion).normalize();
+      const right = new THREE.Vector3(1, 0, 0).applyQuaternion(loco.root.quaternion).normalize();
+      derailGroundY = loco.root.position.y - 0.5;
+      locoDerailVel
+        .copy(fwd)
+        .multiplyScalar(telemetry.speedMs * 0.9)
+        .addScaledVector(right, telemetry.derailLateralSign * 5.2);
+      locoDerailVel.y = 2.4;
+      locoDerailAngVel.set(
+        (Math.random() - 0.5) * 0.4,
+        telemetry.derailLateralSign * 0.55,
+        telemetry.derailLateralSign * 0.85
+      );
+      lhbRake.initDerailment(telemetry.speedMs, telemetry.derailLateralSign);
+      sound.triggerCrash();
+      camCtrl.triggerShake(1.0);
+    }
 
-    bodyMid.addVectors(fPos, rPos).multiplyScalar(0.5);
-    bodyFwd.subVectors(fPos, rPos).normalize();
-    bodyRight.crossVectors(WORLD_UP, bodyFwd).normalize();
-    bodyUp.crossVectors(bodyFwd, bodyRight).normalize();
+    if (telemetry.outcome === 'derailed') {
+      locoDerailVel.y -= 9.81 * dt;
+      loco.root.position.addScaledVector(locoDerailVel, dt);
+      if (loco.root.position.y < derailGroundY) {
+        loco.root.position.y = derailGroundY;
+        locoDerailVel.y = Math.abs(locoDerailVel.y) * 0.25;
+        locoDerailVel.x *= Math.max(0, 1 - 2.6 * dt);
+        locoDerailVel.z *= Math.max(0, 1 - 2.6 * dt);
+        locoDerailAngVel.multiplyScalar(Math.max(0, 1 - 3.2 * dt));
+      }
+      derailEuler.set(
+        locoDerailAngVel.x * dt,
+        locoDerailAngVel.y * dt,
+        locoDerailAngVel.z * dt
+      );
+      derailDq.setFromEuler(derailEuler);
+      loco.root.quaternion.multiply(derailDq);
 
-    bodyBasis.makeBasis(bodyRight, bodyUp, bodyFwd);
-    loco.root.position.copy(bodyMid);
-    loco.root.quaternion.setFromRotationMatrix(bodyBasis);
+      lhbRake.stepDerailment(dt, derailGroundY);
+      loco.updateVisuals(dt, 0, 0, 0, 0, 0, 0, 0, false);
+    } else {
+      // 1. Sample front & rear bogie pivots for WDP-4D
+      spline.sampleInto(telemetry.s + BOGIE_PIVOT_OFFSET, fPos, fTan, fRight, fUp);
+      spline.sampleInto(telemetry.s - BOGIE_PIVOT_OFFSET, rPos, rTan, rRight, rUp);
 
-    invRootQuat.copy(loco.root.quaternion).invert();
-    localBogieTan.copy(fTan).applyQuaternion(invRootQuat);
-    loco.frontBogie.rotation.y = Math.atan2(localBogieTan.x, localBogieTan.z);
+      bodyMid.addVectors(fPos, rPos).multiplyScalar(0.5);
+      const halfChord = fPos.distanceTo(rPos) * 0.5;
+      bodyFwd.subVectors(fPos, rPos).normalize();
+      bodyRight.crossVectors(WORLD_UP, bodyFwd).normalize();
+      bodyUp.crossVectors(bodyFwd, bodyRight).normalize();
 
-    localBogieTan.copy(rTan).applyQuaternion(invRootQuat);
-    loco.rearBogie.rotation.y = Math.atan2(localBogieTan.x, localBogieTan.z);
+      bodyBasis.makeBasis(bodyRight, bodyUp, bodyFwd);
+      loco.root.position.copy(bodyMid);
+      loco.root.quaternion.setFromRotationMatrix(bodyBasis);
 
-    loco.updateVisuals(
-      dt,
-      telemetry.speedMs,
-      telemetry.throttleNotch,
-      telemetry.rollRad,
-      telemetry.bounceY,
-      telemetry.swayX,
-      telemetry.pitchRad,
-      telemetry.emitSparks
+      // Pin Co-Co bogies at exact chord endpoints & full 3D track orientation (flush wheel-rail contact)
+      invRootQuat.copy(loco.root.quaternion).invert();
+
+      loco.frontBogie.position.set(0, 0, halfChord);
+      bogieBasis.makeBasis(fRight, fUp, fTan);
+      bogieWorldQuat.setFromRotationMatrix(bogieBasis);
+      loco.frontBogie.quaternion.copy(invRootQuat).multiply(bogieWorldQuat);
+
+      loco.rearBogie.position.set(0, 0, -halfChord);
+      bogieBasis.makeBasis(rRight, rUp, rTan);
+      bogieWorldQuat.setFromRotationMatrix(bogieBasis);
+      loco.rearBogie.quaternion.copy(invRootQuat).multiply(bogieWorldQuat);
+
+      loco.updateVisuals(
+        dt,
+        telemetry.speedMs,
+        telemetry.wheelSpinMs,
+        telemetry.throttleNotch,
+        telemetry.rollRad,
+        telemetry.bounceY,
+        telemetry.swayX,
+        telemetry.pitchRad,
+        telemetry.emitSparks
+      );
+
+      // 2. Update 6 LHB Express Coaches + dynamic world-space 3D couplers & gangways
+      lhbRake.update(spline, loco, telemetry.s, telemetry.speedMs, dt, elapsed);
+    }
+
+    environment.update(
+      camera.position,
+      loco.root.position,
+      telemetry.s,
+      telemetry.stationIndex,
+      telemetry.stationCleared,
+      dt
     );
-
-    // 2. Update 6 LHB Express Coaches behind WDP-4D
-    lhbRake.update(spline, telemetry.s, telemetry.speedMs, dt, elapsed);
-
-    // 3. Stream world chunks & stations, update camera, audio, and HUD
-    environment.update(camera.position, loco.root.position, telemetry.s);
     stationManager.update(telemetry.s, elapsed);
     camCtrl.update(camera, loco, spline, telemetry.s, dt);
     sound.update(telemetry);
-    hud.update(telemetry);
+    hud.update(telemetry, dt);
 
     renderer.render(scene, camera);
   };

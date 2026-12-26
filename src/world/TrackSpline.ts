@@ -20,12 +20,20 @@ export interface StationDef {
   subtext: string;
 }
 
+export interface AheadCurveInfo {
+  hasCurve: boolean;
+  limitKmh: number;
+  distanceM: number;
+  inCurve: boolean;
+}
+
 export const TRACK_GAUGE = 1.676; // Indian Railways Broad Gauge (1676 mm)
 export const HALF_GAUGE = TRACK_GAUGE * 0.5;
 
 export const STATION_INTERVAL_M = 2000;
 export const FIRST_STATION_S = 1800;
 export const STOP_ZONE_HALF_LEN = 24;
+export const MAX_ROUTE_SPEED_KMH = 130;
 
 export const STATION_CYCLE: Array<{ english: string; hindi: string; code: string }> = [
   { english: 'ITARSI JN', hindi: 'इटारसी जं.', code: 'ET · WCR' },
@@ -41,43 +49,34 @@ const WORLD_UP = new THREE.Vector3(0, 1, 0);
 const WAYPOINT_STEP_M = 125;
 const SAMPLE_STEP_M = 0.5;
 
+export function curvatureToSpeedLimitKmh(absKappa: number): number {
+  if (absKappa <= 0.0012) return MAX_ROUTE_SPEED_KMH;
+  const safeMs = Math.sqrt(0.95 / absKappa);
+  return Math.min(MAX_ROUTE_SPEED_KMH, Math.max(45, Math.round((safeMs * 3.6) / 5) * 5));
+}
+
 /**
  * Endless deterministic broad-gauge spline route with smooth curves,
  * ghat/hill gradients, steel-truss river bridges, level crossings,
- * and Indian Railways stations every ~2.0 km.
- * Maintains a sliding window of arc-length samples so memory remains bounded.
+ * speed limit lookups, and Indian Railways stations every ~2.0 km.
  */
 export class TrackSpline {
   private readonly waypoints: THREE.Vector3[] = [];
   private waypointHeadPos = new THREE.Vector3(0, 0, 0);
-  private waypointHeading = 0; // radians (0 = +Z)
+  private waypointHeading = 0;
   private nextWaypointIdx = 0;
 
   private readonly frames: TrackFrame[] = [];
-  private baseFrameIndex = 0; // global frame index of frames[0]
+  private baseFrameIndex = 0;
   private splineHeadS = 0;
-  private splineSegIdx = 0; // current waypoint segment index being sampled
+  private splineSegIdx = 0;
 
   constructor() {
-    // Seed initial straight departure track (0..250m) so loco + 6 LHB coaches spawn cleanly
-    this.appendWaypoint(new THREE.Vector3(0, 0, -WAYPOINT_STEP_M));
-    this.appendWaypoint(new THREE.Vector3(0, 0, 0));
-    this.appendWaypoint(new THREE.Vector3(0, 0, WAYPOINT_STEP_M));
-    this.appendWaypoint(new THREE.Vector3(0, 0, WAYPOINT_STEP_M * 2));
-    this.waypointHeadPos.set(0, 0, WAYPOINT_STEP_M * 2);
-    this.nextWaypointIdx = 3;
-    this.splineSegIdx = 1; // segment between waypoint[1] (s=0) and waypoint[2]
-
+    this.seedStart();
     this.ensureWindow(220);
   }
 
-  public reset(): void {
-    this.waypoints.length = 0;
-    this.frames.length = 0;
-    this.baseFrameIndex = 0;
-    this.splineHeadS = 0;
-    this.waypointHeading = 0;
-
+  private seedStart(): void {
     this.appendWaypoint(new THREE.Vector3(0, 0, -WAYPOINT_STEP_M));
     this.appendWaypoint(new THREE.Vector3(0, 0, 0));
     this.appendWaypoint(new THREE.Vector3(0, 0, WAYPOINT_STEP_M));
@@ -85,8 +84,16 @@ export class TrackSpline {
     this.waypointHeadPos.set(0, 0, WAYPOINT_STEP_M * 2);
     this.nextWaypointIdx = 3;
     this.splineSegIdx = 1;
+  }
 
-    this.ensureWindow(220);
+  public reset(anchorS = 220): void {
+    this.waypoints.length = 0;
+    this.frames.length = 0;
+    this.baseFrameIndex = 0;
+    this.splineHeadS = 0;
+    this.waypointHeading = 0;
+    this.seedStart();
+    this.ensureWindow(Math.max(220, anchorS));
   }
 
   private appendWaypoint(p: THREE.Vector3): void {
@@ -97,16 +104,13 @@ export class TrackSpline {
     const idx = this.nextWaypointIdx++;
     const approxS = idx * WAYPOINT_STEP_M;
 
-    // Position within current 2.0 km route cycle
-    const cycleOffset = ((approxS - FIRST_STATION_S) % STATION_INTERVAL_M + STATION_INTERVAL_M) % STATION_INTERVAL_M;
-    // Near any station (within ±220 m of station center), enforce straight & flat track
+    const cycleOffset =
+      (((approxS - FIRST_STATION_S) % STATION_INTERVAL_M) + STATION_INTERVAL_M) %
+      STATION_INTERVAL_M;
     const nearStation = cycleOffset < 220 || cycleOffset > STATION_INTERVAL_M - 220;
 
-    // Bridge zones sit around 700..900 m inside each 2km block
     const blockLocal = approxS % STATION_INTERVAL_M;
     const nearBridge = blockLocal >= 640 && blockLocal <= 940;
-
-    // Level crossing flat zone around 1250..1420 m inside each 2km block
     const nearCrossing = blockLocal >= 1200 && blockLocal <= 1450;
 
     let dHeading = 0;
@@ -117,16 +121,14 @@ export class TrackSpline {
       targetY = 0;
     } else if (nearBridge) {
       dHeading = Math.sin(idx * 0.7) * 0.04;
-      targetY = 7.6; // Elevated river viaduct crest
+      targetY = 7.6;
     } else if (nearCrossing) {
       dHeading = 0;
-      targetY = 0.0; // Flat road crossing
+      targetY = 0.0;
     } else {
-      // Deterministic sweeping Indian ghat & countryside curves + gentle hills
       const waveA = Math.sin(idx * 0.62 + 0.4);
       const waveB = Math.cos(idx * 0.37 - 0.8);
-      dHeading = waveA * 0.24 + waveB * 0.12;
-      // Gentle hill/ghat elevation profile
+      dHeading = waveA * 0.25 + waveB * 0.13;
       const elevWave = Math.max(0, Math.sin((blockLocal / STATION_INTERVAL_M) * Math.PI * 1.15));
       targetY = elevWave * 7.8;
     }
@@ -144,9 +146,6 @@ export class TrackSpline {
     this.appendWaypoint(this.waypointHeadPos);
   }
 
-  /**
-   * Catmull-Rom position & tangent helper between waypoints[seg] and waypoints[seg+1].
-   */
   private evalCatmullRom(seg: number, t: number, outPos: THREE.Vector3): void {
     const p0 = this.waypoints[seg - 1];
     const p1 = this.waypoints[seg];
@@ -188,7 +187,6 @@ export class TrackSpline {
         this.generateNextWaypoint();
       }
 
-      // Measure arc-length across segment splineSegIdx with 60 sub-steps and emit uniform 0.5 m frames
       const subSteps = 60;
       const segPts: THREE.Vector3[] = [];
       const segArc: number[] = [0];
@@ -211,7 +209,6 @@ export class TrackSpline {
 
       while (nextEmitS <= segEndS) {
         const localArc = Math.max(0, nextEmitS - segStartS);
-        // Binary/linear search in segArc
         let k = 0;
         while (k < subSteps - 1 && segArc[k + 1] < localArc) {
           k++;
@@ -220,7 +217,6 @@ export class TrackSpline {
         const frac = (localArc - segArc[k]) / span;
         posA.lerpVectors(segPts[k], segPts[k + 1], frac);
 
-        // Smooth local tangent using small offset
         const tApprox = (k + frac) / subSteps;
         const tPrev = Math.max(0, tApprox - 0.015);
         const tNext = Math.min(1, tApprox + 0.015);
@@ -249,7 +245,6 @@ export class TrackSpline {
       this.splineSegIdx++;
     }
 
-    // Recompute smoothed curvature for newly added tail frames
     const span = 8;
     const startCalc = Math.max(0, this.frames.length - 450);
     for (let i = startCalc; i < this.frames.length; i++) {
@@ -264,7 +259,6 @@ export class TrackSpline {
       }
     }
 
-    // Prune old frames behind minTailS to keep RAM bounded forever
     const minKeepGlobalIdx = Math.floor(minTailS / SAMPLE_STEP_M);
     const dropCount = minKeepGlobalIdx - this.baseFrameIndex;
     if (dropCount > 120) {
@@ -344,6 +338,39 @@ export class TrackSpline {
     };
   }
 
+  /**
+   * Scans ahead up to 260m for upcoming speed-restricted curves to drive HUD curve warnings
+   * and speed limit signs.
+   */
+  public getAheadCurveInfo(s: number, lookaheadM = 260): AheadCurveInfo {
+    const curFrame = this.sampleAt(s);
+    const curLimit = curvatureToSpeedLimitKmh(Math.abs(curFrame.curvature));
+    if (curLimit < MAX_ROUTE_SPEED_KMH) {
+      return { hasCurve: true, limitKmh: curLimit, distanceM: 0, inCurve: true };
+    }
+
+    let minLimit = MAX_ROUTE_SPEED_KMH;
+    let firstDist = 0;
+
+    for (let ds = 12; ds <= lookaheadM; ds += 12) {
+      const f = this.sampleAt(s + ds);
+      const lim = curvatureToSpeedLimitKmh(Math.abs(f.curvature));
+      if (lim < MAX_ROUTE_SPEED_KMH) {
+        if (lim < minLimit) {
+          minLimit = lim;
+          firstDist = ds;
+        }
+      }
+    }
+
+    return {
+      hasCurve: minLimit < MAX_ROUTE_SPEED_KMH,
+      limitKmh: minLimit,
+      distanceM: firstDist,
+      inCurve: false,
+    };
+  }
+
   public static getStationByIndex(index: number): StationDef {
     const item = STATION_CYCLE[index % STATION_CYCLE.length];
     const s = FIRST_STATION_S + index * STATION_INTERVAL_M;
@@ -358,14 +385,11 @@ export class TrackSpline {
     };
   }
 
-  /**
-   * Returns deterministic river bridge span (if any) intersecting [sStart, sEnd].
-   */
   public static getBridgeSpanInRange(
     sStart: number,
     sEnd: number
   ): { startS: number; endS: number } | null {
-    const blockIdx = Math.floor((sStart + sEnd) * 0.5 / STATION_INTERVAL_M);
+    const blockIdx = Math.floor(((sStart + sEnd) * 0.5) / STATION_INTERVAL_M);
     const bStart = blockIdx * STATION_INTERVAL_M + 720;
     const bEnd = blockIdx * STATION_INTERVAL_M + 860;
     if (bEnd >= sStart && bStart <= sEnd) {
@@ -374,15 +398,18 @@ export class TrackSpline {
     return null;
   }
 
-  /**
-   * Returns deterministic rural level crossing ("phatak") position if inside [sStart, sEnd].
-   */
   public static getLevelCrossingInRange(sStart: number, sEnd: number): number | null {
-    const blockIdx = Math.floor((sStart + sEnd) * 0.5 / STATION_INTERVAL_M);
+    const blockIdx = Math.floor(((sStart + sEnd) * 0.5) / STATION_INTERVAL_M);
     const crossS = blockIdx * STATION_INTERVAL_M + 1320;
     if (crossS >= sStart + 16 && crossS <= sEnd - 16) {
       return crossS;
     }
     return null;
+  }
+
+  public static getNextLevelCrossing(s: number): number {
+    const blockIdx = Math.floor(s / STATION_INTERVAL_M);
+    const cand = blockIdx * STATION_INTERVAL_M + 1320;
+    return cand >= s - 15 ? cand : (blockIdx + 1) * STATION_INTERVAL_M + 1320;
   }
 }
