@@ -24,11 +24,14 @@ export class CameraController {
   private lastPointerX = 0;
   private lastPointerY = 0;
 
-  // Flyby & derailment shake state
+  // Flyby, showcase & shake state
   private flybyAnchorS = -999;
   private flybySide = 1;
   private readonly flybyCamPos = new THREE.Vector3();
   private shakeStrength = 0;
+  private showcaseMode = false;
+  private showcaseAngle = Math.PI - 0.58;
+  private transitionBlend = 0;
 
   private readonly tmpPos = new THREE.Vector3();
   private readonly tmpLook = new THREE.Vector3();
@@ -37,7 +40,7 @@ export class CameraController {
 
   constructor(domElement: HTMLElement) {
     domElement.addEventListener('pointerdown', (e) => {
-      if (e.target !== domElement || this.activePointerId !== null) return;
+      if (this.showcaseMode || e.target !== domElement || this.activePointerId !== null) return;
       this.activePointerId = e.pointerId;
       this.lastPointerX = e.clientX;
       this.lastPointerY = e.clientY;
@@ -77,12 +80,29 @@ export class CameraController {
     domElement.addEventListener(
       'wheel',
       (e) => {
-        if (this.mode !== 'chase') return;
+        if (this.showcaseMode || this.mode !== 'chase') return;
         e.preventDefault();
         this.orbitDist = Math.max(14, Math.min(40, this.orbitDist + e.deltaY * 0.02));
       },
       { passive: false }
     );
+  }
+
+  public setShowcaseMode(enabled: boolean): void {
+    if (enabled) {
+      this.showcaseMode = true;
+      this.showcaseAngle = Math.PI - 0.58;
+      this.initialized = false;
+      this.transitionBlend = 0;
+    } else if (this.showcaseMode) {
+      this.showcaseMode = false;
+      this.mode = 'chase';
+      this.orbitYaw = 0.38;
+      this.orbitPitch = 0.21;
+      this.orbitDist = 25.0;
+      this.transitionBlend = 1.25;
+      // Keep current smoothPos/smoothLook so camera glides from showcase into chase
+    }
   }
 
   public triggerShake(amount: number): void {
@@ -110,6 +130,7 @@ export class CameraController {
     this.initialized = false;
     this.flybyAnchorS = -999;
     this.shakeStrength = 0;
+    this.transitionBlend = 0;
     if (this.mode === 'chase') {
       this.orbitYaw = 0.38;
       this.orbitPitch = 0.21;
@@ -127,15 +148,52 @@ export class CameraController {
     trainS: number,
     dt: number
   ): void {
+    if (this.showcaseMode) {
+      this.showcaseAngle += dt * 0.22;
+      this.tmpForward.set(0, 0, 1).applyQuaternion(loco.root.quaternion).normalize();
+      const baseYaw = Math.atan2(this.tmpForward.x, this.tmpForward.z) + this.showcaseAngle;
+      const dist = 19.5;
+      const pitch = 0.14;
+      const horizDist = dist * Math.cos(pitch);
+      const height = 2.5 + dist * Math.sin(pitch);
+
+      this.tmpPos.set(
+        loco.root.position.x - Math.sin(baseYaw) * horizDist,
+        loco.root.position.y + height,
+        loco.root.position.z - Math.cos(baseYaw) * horizDist
+      );
+      // Slight right screen bias so loco stands cleanly alongside Main Menu card
+      this.tmpLook.set(
+        loco.root.position.x + this.tmpForward.x * 1.2,
+        loco.root.position.y + 2.35,
+        loco.root.position.z + this.tmpForward.z * 1.2
+      );
+
+      if (!this.initialized) {
+        this.smoothPos.copy(this.tmpPos);
+        this.smoothLook.copy(this.tmpLook);
+        this.initialized = true;
+      } else {
+        this.smoothPos.lerp(this.tmpPos, 1 - Math.exp(-6 * dt));
+        this.smoothLook.lerp(this.tmpLook, 1 - Math.exp(-6 * dt));
+      }
+
+      camera.up.copy(this.tmpUp);
+      camera.position.copy(this.smoothPos);
+      camera.lookAt(this.smoothLook);
+      return;
+    }
+
     if (this.mode === 'cab') {
-      this.tmpPos.set(-0.62, 3.04, 9.52);
+      // Positioned cleanly inside Cab 1 framing windshield wipers, digital gauge screen & levers
+      this.tmpPos.set(-0.56, 3.24, 9.02);
       loco.bodyGroup.localToWorld(this.tmpPos);
 
       const lookDist = 28;
       this.tmpLook.set(
-        -0.62 + Math.sin(this.orbitYaw) * lookDist,
-        2.58 - Math.sin(this.orbitPitch) * 10,
-        9.52 + Math.cos(this.orbitYaw) * lookDist
+        -0.56 + Math.sin(this.orbitYaw) * lookDist,
+        1.65 - Math.sin(this.orbitPitch) * 10,
+        9.02 + Math.cos(this.orbitYaw) * lookDist
       );
       loco.bodyGroup.localToWorld(this.tmpLook);
 
@@ -209,10 +267,16 @@ export class CameraController {
       this.smoothLook.copy(this.tmpLook);
       this.initialized = true;
     } else {
-      const posAlpha = 1 - Math.exp(-8.5 * dt);
-      const lookAlpha = 1 - Math.exp(-11.0 * dt);
-      this.smoothPos.lerp(this.tmpPos, posAlpha);
-      this.smoothLook.lerp(this.tmpLook, lookAlpha);
+      let posRate = 8.5;
+      let lookRate = 11.0;
+      if (this.transitionBlend > 0) {
+        this.transitionBlend = Math.max(0, this.transitionBlend - dt);
+        const t = 1 - this.transitionBlend / 1.25;
+        posRate = 2.6 + t * 5.9;
+        lookRate = 3.2 + t * 7.8;
+      }
+      this.smoothPos.lerp(this.tmpPos, 1 - Math.exp(-posRate * dt));
+      this.smoothLook.lerp(this.tmpLook, 1 - Math.exp(-lookRate * dt));
     }
 
     const minCamY = loco.root.position.y + 1.2;

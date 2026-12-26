@@ -5,7 +5,7 @@ import {
   TrackSpline,
 } from '../world/TrackSpline';
 
-export type RunOutcome = 'running' | 'stopped_success' | 'derailed';
+export type RunOutcome = 'running' | 'boarding' | 'stopped_success' | 'derailed';
 
 export interface TrainTelemetry {
   s: number;
@@ -38,6 +38,8 @@ export interface TrainTelemetry {
   distanceToStationM: number;
   distanceToCrossingM: number;
   inStopZone: boolean;
+  boardingProgress: number;
+  justFinishedBoarding: boolean;
   rollRad: number;
   bounceY: number;
   swayX: number;
@@ -52,21 +54,24 @@ export interface TrainTelemetry {
 }
 
 export const START_S = 190;
-// WDP-4D (123 t) + 6 LHB Express Coaches (6 x 41 t) = 369 tonnes
+// Loco (~123 t) + 6 LHB Express Coaches (6 x 41 t) = 369 tonnes
 const MASS_KG = 369_000;
-const MAX_RAIL_POWER_W = 3_150_000; // 4,500 HP diesel-electric prime mover
-const MAX_TRACTIVE_EFFORT_N = 405_000;
+const DIESEL_RAIL_POWER_W = 3_150_000; // 4,500 HP diesel-electric prime mover (WDP-4D)
+const DIESEL_MAX_TRACTIVE_N = 405_000;
+const ELECTRIC_RAIL_POWER_W = 4_470_000; // 6,000 HP 3-phase electric (WAP-7)
+const ELECTRIC_MAX_TRACTIVE_N = 425_000;
+const BOARDING_DURATION_SEC = 4.0;
 const MAX_SERVICE_BRAKE_N = 430_000;
 const EMERGENCY_BRAKE_N = 840_000;
 const GRAVITY = 9.81;
 
 /**
- * Custom 1D spline train physics for WDP-4D + 6 LHB Express Coaches:
- * - 8-notch diesel-electric throttle with governor lag
+ * Custom 1D spline train physics for WDP-4D / WAP-7 + 6 LHB Express Coaches:
+ * - 8-notch throttle with governor lag (faster 3-phase electric acceleration for WAP-7)
  * - Distributed service & emergency air brakes (+35% stopping distance in Monsoon Rain)
  * - Wet-rail wheel slip at low speed + high throttle
  * - Curve speed limit lookahead, centrifugal roll, and severe overspeed derailment
- * - Level crossing horn bonus, signal compliance, and live score/star ratings
+ * - 4-second station boarding sequence, level crossing horn bonus, and live score/star ratings
  */
 export class TrainPhysics {
   private readonly spline: TrackSpline;
@@ -75,6 +80,9 @@ export class TrainPhysics {
   public speedMs = 0;
   public throttleNotch = 0;
   private engineLoad = 0;
+  private isElectricLoco = false;
+  private railPowerW = DIESEL_RAIL_POWER_W;
+  private maxTractionN = DIESEL_MAX_TRACTIVE_N;
 
   public serviceBrakeHeld = false;
   public emergencyBrakeActive = false;
@@ -95,6 +103,7 @@ export class TrainPhysics {
   private stationCleared = false;
   private stationsStoppedCount = 0;
   private stopHoldTimer = 0;
+  private boardingTimer = 0;
 
   public outcome: RunOutcome = 'running';
   public stopAccuracyPct = 0;
@@ -123,6 +132,12 @@ export class TrainPhysics {
     this.reset();
   }
 
+  public setElectricLoco(isElectric: boolean): void {
+    this.isElectricLoco = isElectric;
+    this.railPowerW = isElectric ? ELECTRIC_RAIL_POWER_W : DIESEL_RAIL_POWER_W;
+    this.maxTractionN = isElectric ? ELECTRIC_MAX_TRACTIVE_N : DIESEL_MAX_TRACTIVE_N;
+  }
+
   public reset(): void {
     this.s = START_S;
     this.speedMs = 0;
@@ -144,6 +159,7 @@ export class TrainPhysics {
     this.stationCleared = false;
     this.stationsStoppedCount = 0;
     this.stopHoldTimer = 0;
+    this.boardingTimer = 0;
     this.outcome = 'running';
     this.stopAccuracyPct = 0;
     this.stopStars = 0;
@@ -161,6 +177,7 @@ export class TrainPhysics {
     this.toastText = '';
     this.toastId = 0;
     this.simTime = 0;
+    this.setElectricLoco(this.isElectricLoco);
   }
 
   /**
@@ -210,7 +227,7 @@ export class TrainPhysics {
   }
 
   public setThrottle(notch: number): void {
-    if (this.outcome === 'derailed') return;
+    if (this.outcome === 'derailed' || this.outcome === 'boarding') return;
     const clamped = Math.max(0, Math.min(8, Math.round(notch)));
     this.throttleNotch = clamped;
     if (clamped > 0 && this.outcome === 'stopped_success') {
@@ -237,10 +254,10 @@ export class TrainPhysics {
     if (!held || this.outcome !== 'running') return;
     const nextCrossS = TrackSpline.getNextLevelCrossing(this.s);
     const dist = nextCrossS - this.s;
-    if (dist >= -10 && dist <= 260 && this.lastHornCrossingS !== nextCrossS) {
+    if (dist >= -10 && dist <= 250 && this.lastHornCrossingS !== nextCrossS) {
       this.lastHornCrossingS = nextCrossS;
-      this.score += 150;
-      this.pushToast('+150 PTS · PHATAK HORN BONUS');
+      this.score += 100;
+      this.pushToast('+100 PHATAK HORN BONUS');
     }
   }
 
@@ -282,6 +299,8 @@ export class TrainPhysics {
         distanceToStationM: TrackSpline.getStationByIndex(this.activeStationIndex).s - this.s,
         distanceToCrossingM: TrackSpline.getNextLevelCrossing(this.s) - this.s,
         inStopZone: false,
+        boardingProgress: 0,
+        justFinishedBoarding: false,
         rollRad: this.rollRad,
         bounceY: this.bounceY,
         swayX: this.swayX,
@@ -327,8 +346,8 @@ export class TrainPhysics {
 
     let tractiveForce = 0;
     if (this.engineLoad > 0.002 && !this.serviceBrakeHeld && !this.emergencyBrakeActive) {
-      const notchPower = MAX_RAIL_POWER_W * this.engineLoad;
-      const notchMaxTraction = MAX_TRACTIVE_EFFORT_N * (0.24 + 0.76 * (this.throttleNotch / 8));
+      const notchPower = this.railPowerW * this.engineLoad;
+      const notchMaxTraction = this.maxTractionN * (0.24 + 0.76 * (this.throttleNotch / 8));
       const vEff = Math.max(this.speedMs, 2.0);
       tractiveForce = Math.min(notchMaxTraction, notchPower / vEff);
       if (isWheelSlip) {
@@ -485,26 +504,47 @@ export class TrainPhysics {
     const distanceToStationM = station.s - this.s;
     const distanceToCrossingM = TrackSpline.getNextLevelCrossing(this.s) - this.s;
 
+    let justFinishedBoarding = false;
     if (this.outcome === 'running') {
       if (inStopZone && speedKmh < 0.45) {
         this.stopHoldTimer += dt;
-        if (this.stopHoldTimer >= 0.45) {
+        if (this.stopHoldTimer >= 0.35) {
           this.speedMs = 0;
-          this.outcome = 'stopped_success';
-          this.stationCleared = true;
-          this.stationsStoppedCount++;
+          this.throttleNotch = 0;
+          this.engineLoad = 0;
+          this.boardingTimer = 0;
+          this.outcome = 'boarding';
           const halfZone = (station.stopEndS - station.stopStartS) * 0.5;
           const err = Math.abs(this.s - station.s);
           this.stopAccuracyPct = Math.round(Math.max(60, 100 - (err / halfZone) * 36));
           this.stopStars = this.stopAccuracyPct >= 90 ? 3 : this.stopAccuracyPct >= 75 ? 2 : 1;
-          const bonus = Math.round(300 + this.stopAccuracyPct * 2);
-          this.score += bonus;
-          this.pushToast(`+${bonus} PTS · ${station.english} STOP!`);
         }
       } else {
         this.stopHoldTimer = 0;
       }
+    } else if (this.outcome === 'boarding') {
+      this.speedMs = 0;
+      this.throttleNotch = 0;
+      this.engineLoad = 0;
+      this.boardingTimer += dt;
+      if (this.boardingTimer >= BOARDING_DURATION_SEC) {
+        this.boardingTimer = BOARDING_DURATION_SEC;
+        this.outcome = 'stopped_success';
+        this.stationCleared = true;
+        this.stationsStoppedCount++;
+        const bonus = Math.round(300 + this.stopAccuracyPct * 2);
+        this.score += bonus;
+        this.pushToast(`+${bonus} PTS · ALL CLEAR — DEPART!`);
+        justFinishedBoarding = true;
+      }
     }
+
+    const boardingProgress =
+      this.outcome === 'boarding'
+        ? Math.min(1, this.boardingTimer / BOARDING_DURATION_SEC)
+        : this.outcome === 'stopped_success'
+          ? 1
+          : 0;
 
     const emitSparks =
       (this.emergencyBrakeActive && speedKmh > 3) ||
@@ -542,6 +582,8 @@ export class TrainPhysics {
       distanceToStationM,
       distanceToCrossingM,
       inStopZone,
+      boardingProgress,
+      justFinishedBoarding,
       rollRad: this.rollRad,
       bounceY: this.bounceY,
       swayX: this.swayX,

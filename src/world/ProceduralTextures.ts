@@ -340,41 +340,111 @@ function drawIREmblem(ctx: CanvasRenderingContext2D, cx: number, cy: number, rad
   ctx.restore();
 }
 
-/**
- * Polished ERS Orange & Cream livery texture for WDP-4D long hood sides:
- * vibrant saffron-orange + warm cream + dark maroon pinstripe + dark slate-grey roof.
- */
-export function createWDP4DHoodSideTexture(): THREE.CanvasTexture {
+export type LocoId = 'wdp4d_ers' | 'wdp4d_bgkt' | 'wap7_gzb';
+
+interface LiveryPalette {
+  lowerBody: string;
+  upperCab: string;
+  roof: string;
+  band: string;
+  stripeTop: string;
+  stripeBottom: string;
+  textMain: string;
+  textLight: string;
+  roadNumber: string;
+  className: string;
+  shed: string;
+  isElectric: boolean;
+}
+
+export const LOCO_PALETTES: Record<LocoId, LiveryPalette> = {
+  wdp4d_ers: {
+    lowerBody: '#ff621a',
+    upperCab: '#f8f0df',
+    roof: '#32373e',
+    band: '#f8f0df',
+    stripeTop: '#360d12',
+    stripeBottom: '#360d12',
+    textMain: '#2b0d11',
+    textLight: '#fffaf0',
+    roadNumber: '40103',
+    className: 'WDP-4D',
+    shed: 'ERS',
+    isElectric: false,
+  },
+  wdp4d_bgkt: {
+    lowerBody: '#243c5a', // Classic Royal Blue
+    upperCab: '#ced4dc',  // Crisp Light Grey-White cab
+    roof: '#2c3644',
+    band: '#f3f4f6',
+    stripeTop: '#eab308', // Iconic Yellow + Red horizontal twin band
+    stripeBottom: '#dc2626',
+    textMain: '#f8fafc',
+    textLight: '#ffffff',
+    roadNumber: '40215',
+    className: 'WDP-4D',
+    shed: 'BGKT',
+    isElectric: false,
+  },
+  wap7_gzb: {
+    lowerBody: '#f1f4f8', // Iconic WAP-7 White
+    upperCab: '#f1f4f8',
+    roof: '#cbd5e1',
+    band: '#c81e24',      // Bold Crimson-Red express band
+    stripeTop: '#360d12',
+    stripeBottom: '#1e293b',
+    textMain: '#ffffff',
+    textLight: '#1e293b',
+    roadNumber: '30218',
+    className: 'WAP-7',
+    shed: 'GZB',
+    isElectric: true,
+  },
+};
+
+export function createLocoHoodSideTexture(locoId: LocoId = 'wdp4d_ers'): THREE.CanvasTexture {
+  const pal = LOCO_PALETTES[locoId];
   const [canvas, ctx] = makeCanvas(2048, 512);
 
-  // Vibrant Saffron-Orange lower & mid hood
-  ctx.fillStyle = '#ff621a';
+  ctx.fillStyle = pal.lowerBody;
   ctx.fillRect(0, 0, 2048, 512);
 
-  // Clean dark slate-grey upper roof / radiator hood rim
-  ctx.fillStyle = '#32373e';
+  // Upper roof / radiator rim
+  ctx.fillStyle = pal.roof;
   ctx.fillRect(0, 0, 2048, 92);
 
-  // Warm cream central side band
-  ctx.fillStyle = '#f8f0df';
-  ctx.fillRect(0, 176, 2048, 118);
+  if (locoId === 'wdp4d_bgkt') {
+    // BGKT Royal Blue: narrow yellow-white-red central stripe across mid-body
+    ctx.fillStyle = '#e5e7eb';
+    ctx.fillRect(0, 178, 2048, 34);
+    ctx.fillStyle = '#eab308';
+    ctx.fillRect(0, 212, 2048, 32);
+    ctx.fillStyle = '#dc2626';
+    ctx.fillRect(0, 244, 2048, 42);
+  } else {
+    // Central band
+    ctx.fillStyle = pal.band;
+    ctx.fillRect(0, 176, 2048, 118);
 
-  // Thin crisp dark maroon pinstripes
-  ctx.fillStyle = '#360d12';
-  ctx.fillRect(0, 166, 2048, 12);
-  ctx.fillRect(0, 292, 2048, 14);
+    ctx.fillStyle = pal.stripeTop;
+    ctx.fillRect(0, 166, 2048, 12);
+    ctx.fillStyle = pal.stripeBottom;
+    ctx.fillRect(0, 292, 2048, 14);
+  }
+
+  ctx.fillStyle = '#25292e';
   ctx.fillRect(0, 90, 2048, 8);
 
-  // Metallic engine access door seams
+  // Metallic panel seams
   for (let x = 80; x < 2000; x += 112) {
-    ctx.strokeStyle = 'rgba(22, 16, 14, 0.28)';
+    ctx.strokeStyle = 'rgba(22, 16, 14, 0.24)';
     ctx.lineWidth = 3;
     ctx.beginPath();
     ctx.moveTo(x, 96);
     ctx.lineTo(x, 504);
     ctx.stroke();
 
-    ctx.strokeStyle = 'rgba(255, 250, 240, 0.18)';
+    ctx.strokeStyle = 'rgba(255, 250, 240, 0.14)';
     ctx.lineWidth = 2;
     ctx.beginPath();
     ctx.moveTo(x + 3, 96);
@@ -385,7 +455,7 @@ export function createWDP4DHoodSideTexture(): THREE.CanvasTexture {
     ctx.fillRect(x + 14, 340, 10, 26);
   }
 
-  // Louvered radiator intake grilles
+  // Louvered radiator / traction inverter grilles
   const drawLouverPanel = (px: number, py: number, pw: number, ph: number) => {
     ctx.fillStyle = '#1e2227';
     ctx.fillRect(px, py, pw, ph);
@@ -404,23 +474,24 @@ export function createWDP4DHoodSideTexture(): THREE.CanvasTexture {
   drawLouverPanel(1698, 104, 240, 60);
   drawLouverPanel(1528, 184, 150, 100);
 
-  // Crisp "INDIAN RAILWAYS" lettering
-  ctx.fillStyle = '#2b0d11';
+  // "INDIAN RAILWAYS" lettering
+  ctx.fillStyle = locoId === 'wdp4d_bgkt' ? '#ffffff' : pal.textMain;
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
   ctx.font = '900 72px "Helvetica Neue", Arial, sans-serif';
-  ctx.fillText('INDIAN RAILWAYS', 1024, 236);
+  ctx.fillText('INDIAN RAILWAYS', 1024, locoId === 'wdp4d_bgkt' ? 142 : 236);
 
-  // Light realistic soot near exhaust top & subtle bottom shadow
-  const topSoot = ctx.createLinearGradient(0, 0, 0, 130);
-  topSoot.addColorStop(0, 'rgba(18, 20, 24, 0.32)');
-  topSoot.addColorStop(1, 'rgba(0, 0, 0, 0)');
-  ctx.fillStyle = topSoot;
-  ctx.fillRect(0, 0, 2048, 130);
+  if (!pal.isElectric) {
+    const topSoot = ctx.createLinearGradient(0, 0, 0, 130);
+    topSoot.addColorStop(0, 'rgba(18, 20, 24, 0.3)');
+    topSoot.addColorStop(1, 'rgba(0, 0, 0, 0)');
+    ctx.fillStyle = topSoot;
+    ctx.fillRect(0, 0, 2048, 130);
+  }
 
   const bottomGrime = ctx.createLinearGradient(0, 420, 0, 512);
   bottomGrime.addColorStop(0, 'rgba(0, 0, 0, 0)');
-  bottomGrime.addColorStop(1, 'rgba(30, 18, 12, 0.25)');
+  bottomGrime.addColorStop(1, 'rgba(30, 18, 12, 0.22)');
   ctx.fillStyle = bottomGrime;
   ctx.fillRect(0, 420, 2048, 92);
 
@@ -430,36 +501,44 @@ export function createWDP4DHoodSideTexture(): THREE.CanvasTexture {
   return tex;
 }
 
-export function createWDP4DCabSideTexture(): THREE.CanvasTexture {
+export function createLocoCabSideTexture(locoId: LocoId = 'wdp4d_ers'): THREE.CanvasTexture {
+  const pal = LOCO_PALETTES[locoId];
   const [canvas, ctx] = makeCanvas(512, 512);
 
-  // Warm cream upper cab
-  ctx.fillStyle = '#f8f0df';
+  ctx.fillStyle = pal.upperCab;
   ctx.fillRect(0, 0, 512, 276);
 
-  // Vibrant saffron-orange lower cab
-  ctx.fillStyle = '#ff621a';
+  ctx.fillStyle = pal.lowerBody;
   ctx.fillRect(0, 276, 512, 236);
 
-  // Dark maroon pinstripe
-  ctx.fillStyle = '#360d12';
-  ctx.fillRect(0, 266, 512, 16);
+  if (locoId === 'wdp4d_bgkt') {
+    ctx.fillStyle = '#dc2626';
+    ctx.fillRect(0, 248, 512, 22);
+    ctx.fillStyle = '#eab308';
+    ctx.fillRect(0, 270, 512, 16);
+  } else if (locoId === 'wap7_gzb') {
+    ctx.fillStyle = '#c81e24';
+    ctx.fillRect(0, 250, 512, 54);
+  } else {
+    ctx.fillStyle = pal.stripeTop;
+    ctx.fillRect(0, 266, 512, 16);
+  }
 
-  ctx.strokeStyle = 'rgba(25, 18, 16, 0.28)';
+  ctx.strokeStyle = 'rgba(25, 18, 16, 0.26)';
   ctx.lineWidth = 3;
   ctx.strokeRect(20, 18, 472, 476);
 
-  drawIREmblem(ctx, 108, 344, 34);
+  drawIREmblem(ctx, 108, 356, 34);
 
-  ctx.fillStyle = '#fffaf0';
+  ctx.fillStyle = pal.textLight;
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
   ctx.font = '900 58px "Arial Black", Arial, sans-serif';
-  ctx.fillText('40103', 312, 346);
+  ctx.fillText(pal.roadNumber, 312, 356);
 
   ctx.font = 'bold 34px Arial, sans-serif';
-  ctx.fillStyle = '#fdf4e4';
-  ctx.fillText('WDP-4D  ·  ERS', 284, 412);
+  ctx.fillStyle = pal.textLight;
+  ctx.fillText(`${pal.className}  ·  ${pal.shed}`, 284, 420);
 
   const tex = finalizeTexture(canvas, 1, 1, true);
   tex.wrapS = THREE.ClampToEdgeWrapping;
@@ -467,22 +546,30 @@ export function createWDP4DCabSideTexture(): THREE.CanvasTexture {
   return tex;
 }
 
-export function createWDP4DFrontNoseTexture(): THREE.CanvasTexture {
+export function createLocoFrontNoseTexture(locoId: LocoId = 'wdp4d_ers'): THREE.CanvasTexture {
+  const pal = LOCO_PALETTES[locoId];
   const [canvas, ctx] = makeCanvas(512, 512);
 
-  // Vibrant Saffron-Orange nose
-  ctx.fillStyle = '#ff621a';
+  ctx.fillStyle = pal.lowerBody;
   ctx.fillRect(0, 0, 512, 512);
 
-  // Top warm cream band
-  ctx.fillStyle = '#f8f0df';
+  ctx.fillStyle = pal.upperCab;
   ctx.fillRect(0, 0, 512, 118);
 
-  // Dark maroon pinstripe
-  ctx.fillStyle = '#360d12';
-  ctx.fillRect(0, 112, 512, 18);
+  if (locoId === 'wdp4d_bgkt') {
+    ctx.fillStyle = '#dc2626';
+    ctx.fillRect(0, 96, 512, 24);
+    ctx.fillStyle = '#eab308';
+    ctx.fillRect(0, 120, 512, 14);
+  } else if (locoId === 'wap7_gzb') {
+    ctx.fillStyle = '#c81e24';
+    ctx.fillRect(0, 96, 512, 58);
+  } else {
+    ctx.fillStyle = pal.stripeTop;
+    ctx.fillRect(0, 112, 512, 18);
+  }
 
-  ctx.strokeStyle = 'rgba(20, 14, 12, 0.24)';
+  ctx.strokeStyle = 'rgba(20, 14, 12, 0.22)';
   ctx.lineWidth = 3;
   ctx.beginPath();
   ctx.moveTo(148, 0);
@@ -491,21 +578,31 @@ export function createWDP4DFrontNoseTexture(): THREE.CanvasTexture {
   ctx.lineTo(364, 512);
   ctx.stroke();
 
-  ctx.fillStyle = '#fffaf0';
+  ctx.fillStyle = pal.textLight;
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
   ctx.font = '900 46px "Arial Black", Arial, sans-serif';
-  ctx.fillText('40103', 132, 260);
-  ctx.fillText('WDP-4D', 368, 260);
+  ctx.fillText(pal.roadNumber, 132, 270);
+  ctx.fillText(pal.className, 368, 270);
 
   ctx.font = 'bold 34px Arial, sans-serif';
-  ctx.fillStyle = '#360d12';
-  ctx.fillText('ERS', 256, 60);
+  ctx.fillStyle = locoId === 'wap7_gzb' ? '#ffffff' : '#261114';
+  ctx.fillText(pal.shed, 256, locoId === 'wap7_gzb' ? 124 : 58);
 
   const tex = finalizeTexture(canvas, 1, 1, true);
   tex.wrapS = THREE.ClampToEdgeWrapping;
   tex.wrapT = THREE.ClampToEdgeWrapping;
   return tex;
+}
+
+export function createWDP4DHoodSideTexture(): THREE.CanvasTexture {
+  return createLocoHoodSideTexture('wdp4d_ers');
+}
+export function createWDP4DCabSideTexture(): THREE.CanvasTexture {
+  return createLocoCabSideTexture('wdp4d_ers');
+}
+export function createWDP4DFrontNoseTexture(): THREE.CanvasTexture {
+  return createLocoFrontNoseTexture('wdp4d_ers');
 }
 
 /**

@@ -12,6 +12,8 @@ export class SoundEngine {
   private masterGain: GainNode | null = null;
   private initialized = false;
   public muted = false;
+  private volume = 0.78;
+  private isElectricLoco = false;
 
   // Diesel prime mover nodes
   private dieselOscA: OscillatorNode | null = null;
@@ -24,6 +26,11 @@ export class SoundEngine {
   // Turbocharger whine nodes
   private turboOsc: OscillatorNode | null = null;
   private turboGain: GainNode | null = null;
+
+  // WAP-7 3-phase electric traction motor whine nodes
+  private electricOscA: OscillatorNode | null = null;
+  private electricOscB: OscillatorNode | null = null;
+  private electricGain: GainNode | null = null;
 
   // Brake hiss, screech & rain ambiance nodes
   private noiseBuffer: AudioBuffer | null = null;
@@ -48,11 +55,12 @@ export class SoundEngine {
 
       this.ctx = new AudioCtx();
       this.masterGain = this.ctx.createGain();
-      this.masterGain.gain.value = this.muted ? 0 : 0.78;
+      this.masterGain.gain.value = this.muted ? 0 : this.volume;
       this.masterGain.connect(this.ctx.destination);
 
       this.noiseBuffer = this.createNoiseBuffer(this.ctx);
       this.setupDieselEngine(this.ctx);
+      this.setupElectricTraction(this.ctx);
       this.setupBrakesAndRain(this.ctx);
       this.setupHorn(this.ctx);
 
@@ -64,10 +72,25 @@ export class SoundEngine {
     }
   }
 
+  public setVolume(vol: number): void {
+    this.volume = Math.max(0, Math.min(1, vol));
+    if (this.ctx && this.masterGain && !this.muted) {
+      this.masterGain.gain.setTargetAtTime(this.volume, this.ctx.currentTime, 0.04);
+    }
+  }
+
+  public getVolume(): number {
+    return this.volume;
+  }
+
+  public setElectricLoco(isElectric: boolean): void {
+    this.isElectricLoco = isElectric;
+  }
+
   public toggleMute(): boolean {
     this.muted = !this.muted;
     if (this.ctx && this.masterGain) {
-      this.masterGain.gain.setTargetAtTime(this.muted ? 0 : 0.78, this.ctx.currentTime, 0.04);
+      this.masterGain.gain.setTargetAtTime(this.muted ? 0 : this.volume, this.ctx.currentTime, 0.04);
     }
     return this.muted;
   }
@@ -135,6 +158,32 @@ export class SoundEngine {
     this.turboOsc.connect(this.turboGain);
     this.turboGain.connect(this.masterGain!);
     this.turboOsc.start();
+  }
+
+  private setupElectricTraction(ctx: AudioContext): void {
+    const bp = ctx.createBiquadFilter();
+    bp.type = 'bandpass';
+    bp.frequency.value = 540;
+    bp.Q.value = 0.85;
+
+    this.electricGain = ctx.createGain();
+    this.electricGain.gain.value = 0;
+
+    this.electricOscA = ctx.createOscillator();
+    this.electricOscA.type = 'sine';
+    this.electricOscA.frequency.value = 170;
+
+    this.electricOscB = ctx.createOscillator();
+    this.electricOscB.type = 'triangle';
+    this.electricOscB.frequency.value = 340;
+
+    this.electricOscA.connect(bp);
+    this.electricOscB.connect(bp);
+    bp.connect(this.electricGain);
+    this.electricGain.connect(this.masterGain!);
+
+    this.electricOscA.start();
+    this.electricOscB.start();
   }
 
   private setupBrakesAndRain(ctx: AudioContext): void {
@@ -270,6 +319,125 @@ export class SoundEngine {
     crunchSrc.stop(now + 1.5);
   }
 
+  public triggerGuardWhistle(): void {
+    this.unlock();
+    if (!this.ctx || !this.masterGain || this.muted) return;
+    const now = this.ctx.currentTime;
+
+    const bursts: Array<[number, number]> = [
+      [0, 0.24],
+      [0.32, 0.38],
+    ];
+
+    for (const [startOff, dur] of bursts) {
+      const t0 = now + startOff;
+      const osc = this.ctx.createOscillator();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(2820, t0);
+
+      const trill = this.ctx.createOscillator();
+      trill.type = 'sine';
+      trill.frequency.setValueAtTime(19, t0);
+      const trillDepth = this.ctx.createGain();
+      trillDepth.gain.setValueAtTime(140, t0);
+      trill.connect(trillDepth);
+      trillDepth.connect(osc.frequency);
+
+      const g = this.ctx.createGain();
+      g.gain.setValueAtTime(0.001, t0);
+      g.gain.exponentialRampToValueAtTime(0.16, t0 + 0.025);
+      g.gain.setValueAtTime(0.15, t0 + dur - 0.04);
+      g.gain.exponentialRampToValueAtTime(0.001, t0 + dur);
+
+      osc.connect(g);
+      g.connect(this.masterGain);
+      osc.start(t0);
+      trill.start(t0);
+      osc.stop(t0 + dur + 0.02);
+      trill.stop(t0 + dur + 0.02);
+    }
+  }
+
+  public triggerAIHorn(): void {
+    if (!this.ctx || !this.masterGain || this.muted) return;
+    const now = this.ctx.currentTime;
+
+    const filter = this.ctx.createBiquadFilter();
+    filter.type = 'bandpass';
+    filter.frequency.value = 720;
+    filter.Q.value = 1.4;
+
+    const g = this.ctx.createGain();
+    g.gain.setValueAtTime(0.001, now);
+    g.gain.linearRampToValueAtTime(0.13, now + 0.14);
+    g.gain.setValueAtTime(0.13, now + 0.56);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.88);
+
+    const oscA = this.ctx.createOscillator();
+    oscA.type = 'sawtooth';
+    oscA.frequency.setValueAtTime(329.63, now);
+    oscA.frequency.linearRampToValueAtTime(304, now + 0.88);
+
+    const oscB = this.ctx.createOscillator();
+    oscB.type = 'sawtooth';
+    oscB.frequency.setValueAtTime(415.3, now);
+    oscB.frequency.linearRampToValueAtTime(382, now + 0.88);
+
+    oscA.connect(filter);
+    oscB.connect(filter);
+    filter.connect(g);
+    g.connect(this.masterGain);
+
+    oscA.start(now);
+    oscB.start(now);
+    oscA.stop(now + 0.92);
+    oscB.stop(now + 0.92);
+  }
+
+  public triggerPassingWhoosh(relativeSpeedMs: number): void {
+    if (!this.ctx || !this.masterGain || !this.noiseBuffer || this.muted) return;
+    const now = this.ctx.currentTime;
+    const speedFactor = Math.max(0.55, Math.min(1.5, relativeSpeedMs / 40));
+
+    // Wind rush bandpass sweep (high -> low Doppler pass)
+    const src = this.ctx.createBufferSource();
+    src.buffer = this.noiseBuffer;
+    src.loop = true;
+
+    const bp = this.ctx.createBiquadFilter();
+    bp.type = 'bandpass';
+    bp.frequency.setValueAtTime(1450 * speedFactor, now);
+    bp.frequency.exponentialRampToValueAtTime(240, now + 0.95);
+    bp.Q.value = 1.1;
+
+    const g = this.ctx.createGain();
+    g.gain.setValueAtTime(0.001, now);
+    g.gain.linearRampToValueAtTime(0.32 * speedFactor, now + 0.16);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 1.05);
+
+    src.connect(bp);
+    bp.connect(g);
+    g.connect(this.masterGain);
+    src.start(now);
+    src.stop(now + 1.08);
+
+    // Sub-bass pressure wave thump as the locos pass side-by-side
+    const thump = this.ctx.createOscillator();
+    thump.type = 'sine';
+    thump.frequency.setValueAtTime(92, now);
+    thump.frequency.exponentialRampToValueAtTime(34, now + 0.34);
+
+    const tg = this.ctx.createGain();
+    tg.gain.setValueAtTime(0.001, now);
+    tg.gain.linearRampToValueAtTime(0.28 * speedFactor, now + 0.08);
+    tg.gain.exponentialRampToValueAtTime(0.001, now + 0.42);
+
+    thump.connect(tg);
+    tg.connect(this.masterGain);
+    thump.start(now);
+    thump.stop(now + 0.45);
+  }
+
   private triggerTrackClack(speedMs: number): void {
     if (!this.ctx || !this.masterGain || !this.noiseBuffer || this.muted) return;
 
@@ -307,17 +475,33 @@ export class SoundEngine {
     const isDerailed = t.outcome === 'derailed';
     const load = isDerailed ? 0 : Math.max(t.engineLoad, t.throttleNotch / 10);
 
-    if (this.dieselOscA && this.dieselOscB && this.dieselChugLfo && this.dieselFilter && this.dieselGain) {
-      this.dieselOscA.frequency.setTargetAtTime(34 + load * 44, now, 0.12);
-      this.dieselOscB.frequency.setTargetAtTime(68 + load * 88, now, 0.12);
-      this.dieselChugLfo.frequency.setTargetAtTime(4.8 + load * 11.5, now, 0.15);
-      this.dieselFilter.frequency.setTargetAtTime(145 + load * 390, now, 0.15);
-      this.dieselGain.gain.setTargetAtTime(isDerailed ? 0.04 : 0.14 + load * 0.18, now, 0.15);
-    }
+    if (this.isElectricLoco) {
+      if (this.dieselGain) this.dieselGain.gain.setTargetAtTime(0, now, 0.1);
+      if (this.turboGain) this.turboGain.gain.setTargetAtTime(0, now, 0.1);
 
-    if (this.turboOsc && this.turboGain) {
-      this.turboOsc.frequency.setTargetAtTime(460 + load * 1450, now, 0.22);
-      this.turboGain.gain.setTargetAtTime(isDerailed ? 0 : 0.002 + load * 0.036, now, 0.18);
+      if (this.electricOscA && this.electricOscB && this.electricGain) {
+        const speedNorm = Math.min(1, t.speedKmh / 120);
+        const fBase = 165 + speedNorm * 490 + load * 65;
+        this.electricOscA.frequency.setTargetAtTime(fBase, now, 0.1);
+        this.electricOscB.frequency.setTargetAtTime(fBase * 2.02, now, 0.1);
+        const eVol = isDerailed ? 0 : 0.015 + load * 0.055 + speedNorm * 0.035;
+        this.electricGain.gain.setTargetAtTime(eVol, now, 0.12);
+      }
+    } else {
+      if (this.electricGain) this.electricGain.gain.setTargetAtTime(0, now, 0.1);
+
+      if (this.dieselOscA && this.dieselOscB && this.dieselChugLfo && this.dieselFilter && this.dieselGain) {
+        this.dieselOscA.frequency.setTargetAtTime(34 + load * 44, now, 0.12);
+        this.dieselOscB.frequency.setTargetAtTime(68 + load * 88, now, 0.12);
+        this.dieselChugLfo.frequency.setTargetAtTime(4.8 + load * 11.5, now, 0.15);
+        this.dieselFilter.frequency.setTargetAtTime(145 + load * 390, now, 0.15);
+        this.dieselGain.gain.setTargetAtTime(isDerailed ? 0.04 : 0.14 + load * 0.18, now, 0.15);
+      }
+
+      if (this.turboOsc && this.turboGain) {
+        this.turboOsc.frequency.setTargetAtTime(460 + load * 1450, now, 0.22);
+        this.turboGain.gain.setTargetAtTime(isDerailed ? 0 : 0.002 + load * 0.036, now, 0.18);
+      }
     }
 
     if (t.railJointTriggered && !isDerailed) {

@@ -29,6 +29,7 @@ export interface AheadCurveInfo {
 
 export const TRACK_GAUGE = 1.676; // Indian Railways Broad Gauge (1676 mm)
 export const HALF_GAUGE = TRACK_GAUGE * 0.5;
+export const ADJACENT_TRACK_OFFSET = -5.4; // Parallel broad-gauge mainline track center-to-center spacing
 
 export const STATION_INTERVAL_M = 2000;
 export const FIRST_STATION_S = 1800;

@@ -11,6 +11,7 @@ export interface HUDCallbacks {
   onCycleWeather: () => WeatherMode;
   onToggleMute: () => boolean;
   onToggleFullscreen: () => void;
+  onOpenMenu: () => void;
   onContinueRoute: () => void;
   onResetOnTrack: () => void;
   onRestartRun: () => void;
@@ -18,13 +19,14 @@ export interface HUDCallbacks {
 
 /**
  * Compact, responsive mobile HUD (Landscape & Portrait):
- * - Top Center: Speed, Notch, Next Station countdown, Score & Stars, Curve Speed/Slip Advisories
- * - Top Right: Weather/Time toggle (Day/Sunset/Night/Rain), Mute, Fullscreen
+ * - Top Center: Speed, Notch, Next Station countdown, Score & Stars, Boarding Progress, Curve Advisories
+ * - Top Right: Weather/Time toggle (Day/Sunset/Night/Rain), Mute, Fullscreen, Menu
  * - Left: Compact Vertical Throttle Notch Slider (0–8)
  * - Right Bottom: HORN hold, CAM (CHASE / CAB / FLYBY), BRAKE hold, E-BRAKE
  * - Station Stop & Derailment Overlays
  */
 export class HUD {
+  private readonly rootLayer: HTMLElement;
   private readonly speedEl: HTMLElement;
   private readonly notchEl: HTMLElement;
   private readonly stationNameEl: HTMLElement;
@@ -36,6 +38,9 @@ export class HUD {
   private readonly advisoryEl: HTMLElement;
   private readonly slipEl: HTMLElement;
   private readonly toastEl: HTMLElement;
+  private readonly boardingEl: HTMLElement;
+  private readonly boardingFillEl: HTMLElement;
+  private readonly boardingLabelEl: HTMLElement;
 
   private readonly throttleTrack: HTMLElement;
   private readonly throttleFill: HTMLElement;
@@ -50,6 +55,7 @@ export class HUD {
   private readonly weatherBtn: HTMLButtonElement;
   private readonly muteBtn: HTMLButtonElement;
   private readonly fsBtn: HTMLButtonElement;
+  private readonly menuBtn: HTMLButtonElement;
 
   private readonly bannerOverlay: HTMLElement;
   private readonly bannerBadge: HTMLElement;
@@ -63,10 +69,11 @@ export class HUD {
   private activeNotch = 0;
   private lastToastId = 0;
   private toastTimer = 0;
+  private locoLabel = 'WDP-4D ERS #40103';
 
   constructor(container: HTMLElement, callbacks: HUDCallbacks) {
     container.innerHTML = `
-      <div class="hud-layer">
+      <div class="hud-layer" id="hud-layer">
         <!-- Top Center Compact Telemetry Pill -->
         <div class="hud-top-stack">
           <div class="telemetry-pill">
@@ -94,6 +101,15 @@ export class HUD {
             </div>
           </div>
 
+          <div id="hud-boarding" class="boarding-pill hidden">
+            <div class="boarding-head">
+              <span id="hud-boarding-label">BOARDING PASSENGERS...</span>
+            </div>
+            <div class="boarding-bar-bg">
+              <div id="hud-boarding-fill" class="boarding-bar-fill"></div>
+            </div>
+          </div>
+
           <div id="hud-overspeed" class="overspeed-alert hidden">
             <span class="alert-dot"></span>
             <span id="hud-overspeed-text">CURVE OVERSPEED — REDUCE SPEED</span>
@@ -104,7 +120,7 @@ export class HUD {
           <div id="hud-toast" class="toast-pill hidden"></div>
         </div>
 
-        <!-- Top Right Utility Controls (Weather/Time + Audio Mute + Fullscreen) -->
+        <!-- Top Right Utility Controls (Weather/Time + Audio Mute + Fullscreen + Menu) -->
         <div class="hud-top-right">
           <button id="btn-weather" class="util-btn" type="button" title="Cycle Day / Sunset / Night / Rain">
             <span id="weather-label">☀ DAY</span>
@@ -114,6 +130,9 @@ export class HUD {
           </button>
           <button id="btn-fs" class="util-btn" type="button" title="Fullscreen Landscape">
             <span id="fs-label">⛶ FULL</span>
+          </button>
+          <button id="btn-menu" class="util-btn" type="button" title="Main Menu">
+            <span>🏠 MENU</span>
           </button>
         </div>
 
@@ -177,6 +196,7 @@ export class HUD {
       </div>
     `;
 
+    this.rootLayer = container.querySelector('#hud-layer')!;
     this.speedEl = container.querySelector('#hud-speed')!;
     this.notchEl = container.querySelector('#hud-notch')!;
     this.stationNameEl = container.querySelector('#hud-station-name')!;
@@ -188,6 +208,9 @@ export class HUD {
     this.advisoryEl = container.querySelector('#hud-advisory')!;
     this.slipEl = container.querySelector('#hud-slip')!;
     this.toastEl = container.querySelector('#hud-toast')!;
+    this.boardingEl = container.querySelector('#hud-boarding')!;
+    this.boardingFillEl = container.querySelector('#hud-boarding-fill')!;
+    this.boardingLabelEl = container.querySelector('#hud-boarding-label')!;
 
     this.throttleTrack = container.querySelector('#throttle-track')!;
     this.throttleFill = container.querySelector('#throttle-fill')!;
@@ -210,6 +233,7 @@ export class HUD {
     this.weatherBtn = container.querySelector('#btn-weather')!;
     this.muteBtn = container.querySelector('#btn-mute')!;
     this.fsBtn = container.querySelector('#btn-fs')!;
+    this.menuBtn = container.querySelector('#btn-menu')!;
 
     this.bannerOverlay = container.querySelector('#hud-banner')!;
     this.bannerBadge = container.querySelector('#banner-badge')!;
@@ -316,6 +340,11 @@ export class HUD {
       callbacks.onToggleFullscreen();
     });
 
+    this.menuBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      callbacks.onOpenMenu();
+    });
+
     this.continueBtn.addEventListener('click', (e) => {
       e.stopPropagation();
       callbacks.onContinueRoute();
@@ -332,6 +361,14 @@ export class HUD {
     });
 
     this.setThrottleUI(0);
+  }
+
+  public setVisible(visible: boolean): void {
+    this.rootLayer.classList.toggle('hidden', !visible);
+  }
+
+  public setLocoLabel(label: string): void {
+    this.locoLabel = label;
   }
 
   public setThrottleUI(notch: number): void {
@@ -461,15 +498,26 @@ export class HUD {
       eSub.textContent = t.emergencyBrakeActive ? 'ENGAGED' : 'EMERGENCY';
     }
 
+    if (t.outcome === 'boarding') {
+      this.boardingEl.classList.remove('hidden');
+      const pct = Math.round(t.boardingProgress * 100);
+      const remSec = Math.max(0, 4 * (1 - t.boardingProgress)).toFixed(1);
+      this.boardingFillEl.style.width = `${pct}%`;
+      this.boardingLabelEl.textContent = `BOARDING AT ${t.stationName} · ${remSec}s`;
+    } else {
+      this.boardingEl.classList.add('hidden');
+    }
+
     if (t.outcome === 'stopped_success') {
       this.bannerOverlay.classList.remove('hidden');
-      this.bannerBadge.textContent = 'WDP-4D #40103 · 6 LHB COACHES';
+      this.bannerBadge.textContent = `${this.locoLabel} · 6 LHB COACHES`;
       this.bannerBadge.className = 'banner-badge';
-      this.bannerTitle.textContent = `Stopped Successfully (${t.stopAccuracyPct}%)`;
+      this.bannerTitle.textContent = `ALL CLEAR — DEPART (${t.stopAccuracyPct}%)`;
       this.bannerStars.textContent = '★'.repeat(t.stopStars) + '☆'.repeat(3 - t.stopStars);
       this.bannerScore.textContent = `Accuracy: ${t.stopAccuracyPct}% · Total Score: ${t.score}`;
       this.bannerScore.className = 'banner-score success';
-      this.bannerSubtitle.textContent = `Arrived cleanly at ${t.stationName}. Throttle up or tap Continue for the next station.`;
+      this.bannerSubtitle.textContent = `Boarding complete at ${t.stationName}. Throttle up or tap Depart for the next station.`;
+      this.continueBtn.textContent = 'ALL CLEAR — DEPART →';
       this.continueBtn.classList.remove('hidden');
       this.resetTrackBtn.classList.add('hidden');
     } else if (t.outcome === 'derailed') {

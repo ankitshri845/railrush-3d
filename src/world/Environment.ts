@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import {
+  ADJACENT_TRACK_OFFSET,
   curvatureToSpeedLimitKmh,
   HALF_GAUGE,
   STATION_INTERVAL_M,
@@ -31,10 +32,18 @@ interface SignalHandle {
   haloMat: THREE.SpriteMaterial;
 }
 
+interface CrossingHandle {
+  crossS: number;
+  rightBoom: THREE.Group;
+  leftBoom: THREE.Group;
+  angle: number;
+}
+
 interface StreamedChunk {
   index: number;
   group: THREE.Group;
   signals: SignalHandle[];
+  crossings: CrossingHandle[];
   disposableGeos: THREE.BufferGeometry[];
   disposableMats: THREE.Material[];
   disposableTexs: THREE.Texture[];
@@ -529,6 +538,7 @@ export class Environment {
     const sEnd = sStart + CHUNK_LEN;
     const group = new THREE.Group();
     const signals: SignalHandle[] = [];
+    const crossings: CrossingHandle[] = [];
     const disposableGeos: THREE.BufferGeometry[] = [];
     const disposableMats: THREE.Material[] = [];
     const disposableTexs: THREE.Texture[] = [];
@@ -548,7 +558,7 @@ export class Environment {
     }
 
     if (crossingS !== null) {
-      this.buildLevelCrossing(crossingS, group, disposableGeos);
+      this.buildLevelCrossing(crossingS, group, crossings, disposableGeos, disposableMats);
     }
 
     this.buildChunkProps(
@@ -564,7 +574,15 @@ export class Environment {
       disposableTexs
     );
 
-    return { index: chunkIndex, group, signals, disposableGeos, disposableMats, disposableTexs };
+    return {
+      index: chunkIndex,
+      group,
+      signals,
+      crossings,
+      disposableGeos,
+      disposableMats,
+      disposableTexs,
+    };
   }
 
   private buildChunkTrack(
@@ -601,49 +619,58 @@ export class Environment {
       { x: 0.068, y: -0.15 },
     ];
 
-    for (let i = 0; i < samples; i++) {
-      const s = Math.min(sEnd, sStart + (i / (samples - 1)) * (sEnd - sStart));
-      const f = this.spline.sampleAt(s);
+    const trackOffsets = [0, ADJACENT_TRACK_OFFSET];
 
-      for (let p = 0; p < bProfile.length; p++) {
-        const px = f.position.x + f.right.x * bProfile[p].x + f.up.x * bProfile[p].y;
-        const py = f.position.y + f.right.y * bProfile[p].x + f.up.y * bProfile[p].y;
-        const pz = f.position.z + f.right.z * bProfile[p].x + f.up.z * bProfile[p].y;
-        ballastPositions.push(px, py, pz);
-        ballastNormals.push(f.up.x, f.up.y, f.up.z);
-        ballastUvs.push(p / (bProfile.length - 1), s * 0.28);
-      }
+    for (let tIdx = 0; tIdx < trackOffsets.length; tIdx++) {
+      const trackCenterOx = trackOffsets[tIdx];
+      const baseBallastVert = tIdx * samples * 4;
+      const baseRailVert = tIdx * samples * 12;
 
-      for (const sideOffset of [-HALF_GAUGE, HALF_GAUGE]) {
-        for (let p = 0; p < rProfile.length; p++) {
-          const ox = sideOffset + rProfile[p].x;
-          const oy = rProfile[p].y;
-          const px = f.position.x + f.right.x * ox + f.up.x * oy;
-          const py = f.position.y + f.right.y * ox + f.up.y * oy;
-          const pz = f.position.z + f.right.z * ox + f.up.z * oy;
-          railPositions.push(px, py, pz);
-          const nx = p < 2 ? -f.right.x : p > 3 ? f.right.x : f.up.x;
-          const ny = p >= 2 && p <= 3 ? f.up.y : 0.35;
-          const nz = p < 2 ? -f.right.z : p > 3 ? f.right.z : f.up.z;
-          railNormals.push(nx, ny, nz);
+      for (let i = 0; i < samples; i++) {
+        const s = Math.min(sEnd, sStart + (i / (samples - 1)) * (sEnd - sStart));
+        const f = this.spline.sampleAt(s);
+
+        for (let p = 0; p < bProfile.length; p++) {
+          const ox = trackCenterOx + bProfile[p].x;
+          const px = f.position.x + f.right.x * ox + f.up.x * bProfile[p].y;
+          const py = f.position.y + f.right.y * ox + f.up.y * bProfile[p].y;
+          const pz = f.position.z + f.right.z * ox + f.up.z * bProfile[p].y;
+          ballastPositions.push(px, py, pz);
+          ballastNormals.push(f.up.x, f.up.y, f.up.z);
+          ballastUvs.push(p / (bProfile.length - 1), s * 0.28);
+        }
+
+        for (const sideOffset of [-HALF_GAUGE, HALF_GAUGE]) {
+          for (let p = 0; p < rProfile.length; p++) {
+            const ox = trackCenterOx + sideOffset + rProfile[p].x;
+            const oy = rProfile[p].y;
+            const px = f.position.x + f.right.x * ox + f.up.x * oy;
+            const py = f.position.y + f.right.y * ox + f.up.y * oy;
+            const pz = f.position.z + f.right.z * ox + f.up.z * oy;
+            railPositions.push(px, py, pz);
+            const nx = p < 2 ? -f.right.x : p > 3 ? f.right.x : f.up.x;
+            const ny = p >= 2 && p <= 3 ? f.up.y : 0.35;
+            const nz = p < 2 ? -f.right.z : p > 3 ? f.right.z : f.up.z;
+            railNormals.push(nx, ny, nz);
+          }
         }
       }
-    }
 
-    for (let i = 0; i < samples - 1; i++) {
-      const b0 = i * 4;
-      const b1 = (i + 1) * 4;
-      for (let q = 0; q < 3; q++) {
-        ballastIndices.push(b0 + q, b1 + q, b0 + q + 1);
-        ballastIndices.push(b0 + q + 1, b1 + q, b1 + q + 1);
-      }
+      for (let i = 0; i < samples - 1; i++) {
+        const b0 = baseBallastVert + i * 4;
+        const b1 = baseBallastVert + (i + 1) * 4;
+        for (let q = 0; q < 3; q++) {
+          ballastIndices.push(b0 + q, b1 + q, b0 + q + 1);
+          ballastIndices.push(b0 + q + 1, b1 + q, b1 + q + 1);
+        }
 
-      for (let side = 0; side < 2; side++) {
-        const r0 = i * 12 + side * 6;
-        const r1 = (i + 1) * 12 + side * 6;
-        for (let q = 0; q < 5; q++) {
-          railIndices.push(r0 + q, r1 + q, r0 + q + 1);
-          railIndices.push(r0 + q + 1, r1 + q, r1 + q + 1);
+        for (let side = 0; side < 2; side++) {
+          const r0 = baseRailVert + i * 12 + side * 6;
+          const r1 = baseRailVert + (i + 1) * 12 + side * 6;
+          for (let q = 0; q < 5; q++) {
+            railIndices.push(r0 + q, r1 + q, r0 + q + 1);
+            railIndices.push(r0 + q + 1, r1 + q, r1 + q + 1);
+          }
         }
       }
     }
@@ -676,20 +703,28 @@ export class Environment {
       sPositions.push(s);
     }
 
-    const sleeperInst = new THREE.InstancedMesh(this.sleeperGeo, this.sleeperMat, sPositions.length);
+    const totalSleepers = sPositions.length * 2;
+    const sleeperInst = new THREE.InstancedMesh(this.sleeperGeo, this.sleeperMat, totalSleepers);
     sleeperInst.receiveShadow = true;
-    const clipInst = new THREE.InstancedMesh(this.combinedClipGeo, this.clipMat, sPositions.length);
+    const clipInst = new THREE.InstancedMesh(this.combinedClipGeo, this.clipMat, totalSleepers);
 
     const dummy = new THREE.Object3D();
     const basis = new THREE.Matrix4();
+    let instIdx = 0;
     for (let i = 0; i < sPositions.length; i++) {
       const f = this.spline.sampleAt(sPositions[i]);
       basis.makeBasis(f.right, f.up, f.tangent);
-      dummy.position.copy(f.position).addScaledVector(f.up, -0.23);
-      dummy.quaternion.setFromRotationMatrix(basis);
-      dummy.updateMatrix();
-      sleeperInst.setMatrixAt(i, dummy.matrix);
-      clipInst.setMatrixAt(i, dummy.matrix);
+      for (const trackCenterOx of trackOffsets) {
+        dummy.position
+          .copy(f.position)
+          .addScaledVector(f.right, trackCenterOx)
+          .addScaledVector(f.up, -0.23);
+        dummy.quaternion.setFromRotationMatrix(basis);
+        dummy.updateMatrix();
+        sleeperInst.setMatrixAt(instIdx, dummy.matrix);
+        clipInst.setMatrixAt(instIdx, dummy.matrix);
+        instIdx++;
+      }
     }
     sleeperInst.instanceMatrix.needsUpdate = true;
     clipInst.instanceMatrix.needsUpdate = true;
@@ -708,8 +743,10 @@ export class Environment {
   ): void {
     const step = 12.5;
     const samples = Math.floor((sEnd - sStart) / step) + 1;
-    // Continuous grassy embankment flanks ballast at |ox| = 2.05 .. 5.8 before opening to fields
-    const latOffsets = [-125, -78, -42, -18, -5.8, -2.6, -2.05, 2.05, 2.6, 5.8, 18, 42, 78, 125];
+    // Wide flat roadbed across both tracks (-8.1 .. +2.7) flanked by grassy embankments
+    const latOffsets = [
+      -125, -78, -42, -18, -11.2, -8.1, -5.4, -2.7, -2.05, 2.05, 2.7, 5.8, 18, 42, 78, 125,
+    ];
     const cols = latOffsets.length;
 
     const positions: number[] = [];
@@ -746,9 +783,9 @@ export class Environment {
         const pz = f.position.z + f.right.z * ox;
 
         let py = f.position.y - 0.52;
-        if (Math.abs(ox) <= 2.7) {
+        if (ox >= -8.2 && ox <= 2.75) {
           py = f.position.y - 0.48 - valleyDip;
-        } else if (Math.abs(ox) <= 6.0) {
+        } else if (ox >= -11.4 && ox <= 6.0) {
           py = f.position.y - 0.65 - valleyDip;
         } else {
           const hillWave =
@@ -763,12 +800,11 @@ export class Environment {
         }
 
         positions.push(px, py, pz);
-        // Slightly warped UVs so organic farm texture flows naturally without rectangular grid lines
         uvs.push((ox + 125) * 0.0085 + Math.sin(s * 0.01) * 0.06, s * 0.0085);
 
         if (valleyDip > 3.5) {
           tmpCol.copy(valleyDirt);
-        } else if (Math.abs(ox) <= 6.0) {
+        } else if (ox >= -11.4 && ox <= 6.0) {
           tmpCol.copy(grassEmbankment);
         } else if (Math.abs(ox) >= 75) {
           tmpCol.copy(distantHill);
@@ -812,12 +848,14 @@ export class Environment {
     disposableGeos: THREE.BufferGeometry[]
   ): void {
     const spanStep = 10;
-    const deckGeo = new THREE.BoxGeometry(5.2, 0.72, spanStep + 0.35);
+    const bridgeCenterOx = ADJACENT_TRACK_OFFSET * 0.5; // -2.7 m centered over both tracks
+    const bridgeWidth = 10.6;
+    const deckGeo = new THREE.BoxGeometry(bridgeWidth, 0.72, spanStep + 0.35);
     const sideChordGeo = new THREE.BoxGeometry(0.24, 0.28, spanStep + 0.2);
     const vertPostGeo = new THREE.BoxGeometry(0.22, 4.6, 0.22);
     const diagGeo = new THREE.BoxGeometry(0.18, 6.2, 0.18);
-    const topStrutGeo = new THREE.BoxGeometry(5.1, 0.22, 0.24);
-    const pierGeo = new THREE.BoxGeometry(3.5, 16, 1.9);
+    const topStrutGeo = new THREE.BoxGeometry(bridgeWidth, 0.22, 0.24);
+    const pierGeo = new THREE.BoxGeometry(8.8, 16, 1.9);
     disposableGeos.push(deckGeo, sideChordGeo, vertPostGeo, diagGeo, topStrutGeo, pierGeo);
 
     for (let s = bStart; s < bEnd; s += spanStep) {
@@ -827,12 +865,15 @@ export class Environment {
       const q = new THREE.Quaternion().setFromRotationMatrix(basis);
 
       const deck = new THREE.Mesh(deckGeo, this.bridgeConcreteMat);
-      deck.position.copy(f.position).addScaledVector(f.up, -0.82);
+      deck.position
+        .copy(f.position)
+        .addScaledVector(f.right, bridgeCenterOx)
+        .addScaledVector(f.up, -0.82);
       deck.quaternion.copy(q);
       deck.receiveShadow = true;
       group.add(deck);
 
-      for (const side of [-2.48, 2.48]) {
+      for (const side of [bridgeCenterOx - 5.15, bridgeCenterOx + 5.15]) {
         const topChord = new THREE.Mesh(sideChordGeo, this.bridgeSteelMat);
         topChord.position
           .copy(f.position)
@@ -860,7 +901,10 @@ export class Environment {
       }
 
       const topStrut = new THREE.Mesh(topStrutGeo, this.bridgeSteelMat);
-      topStrut.position.copy(f.position).addScaledVector(f.up, 4.35);
+      topStrut.position
+        .copy(f.position)
+        .addScaledVector(f.right, bridgeCenterOx)
+        .addScaledVector(f.up, 4.35);
       topStrut.quaternion.copy(q);
       group.add(topStrut);
     }
@@ -868,7 +912,11 @@ export class Environment {
     for (let s = bStart + 18; s <= bEnd - 15; s += 30) {
       const f = this.spline.sampleAt(s);
       const pier = new THREE.Mesh(pierGeo, this.bridgeConcreteMat);
-      pier.position.set(f.position.x, f.position.y - 8.6, f.position.z);
+      pier.position.set(
+        f.position.x + f.right.x * bridgeCenterOx,
+        f.position.y - 8.6,
+        f.position.z + f.right.z * bridgeCenterOx
+      );
       pier.rotation.y = Math.atan2(f.tangent.x, f.tangent.z);
       group.add(pier);
     }
@@ -886,7 +934,9 @@ export class Environment {
   private buildLevelCrossing(
     crossS: number,
     group: THREE.Group,
-    disposableGeos: THREE.BufferGeometry[]
+    crossings: CrossingHandle[],
+    disposableGeos: THREE.BufferGeometry[],
+    disposableMats: THREE.Material[]
   ): void {
     const f = this.spline.sampleAt(crossS);
     const basis = new THREE.Matrix4().makeBasis(f.right, f.up, f.tangent);
@@ -894,41 +944,96 @@ export class Environment {
     lcGroup.position.copy(f.position);
     lcGroup.quaternion.setFromRotationMatrix(basis);
 
-    const roadGeo = new THREE.BoxGeometry(58, 0.14, 6.2);
+    const roadGeo = new THREE.BoxGeometry(66, 0.14, 6.4);
     disposableGeos.push(roadGeo);
     const road = new THREE.Mesh(roadGeo, this.roadMat);
-    road.position.set(0, -0.06, 0);
+    road.position.set(-2.7, -0.06, 0);
     road.receiveShadow = true;
     lcGroup.add(road);
 
     const postGeo = new THREE.BoxGeometry(0.24, 1.4, 0.24);
-    const boomGeo = new THREE.BoxGeometry(0.12, 4.6, 0.12);
+    const boomGeo = new THREE.BoxGeometry(0.12, 5.2, 0.12);
     disposableGeos.push(postGeo, boomGeo);
 
-    for (const side of [-3.6, 3.6]) {
+    const makeBarrier = (bx: number, bz: number): THREE.Group => {
       const post = new THREE.Mesh(postGeo, this.darkMetalMat);
-      post.position.set(side, 0.55, side > 0 ? -3.4 : 3.4);
+      post.position.set(bx, 0.55, bz);
       lcGroup.add(post);
 
+      const pivot = new THREE.Group();
+      pivot.position.set(bx, 1.15, bz);
       const boom = new THREE.Mesh(boomGeo, this.barrierYellowMat);
-      boom.position.set(side, 3.05, side > 0 ? -3.4 : 3.4);
-      boom.rotation.x = side > 0 ? 0.14 : -0.14;
-      lcGroup.add(boom);
-    }
+      boom.position.set(0, 2.55, 0);
+      pivot.add(boom);
+      pivot.rotation.x = 0.12;
+      lcGroup.add(pivot);
+      return pivot;
+    };
 
+    const rightBoom = makeBarrier(-8.8, -3.4);
+    const leftBoom = makeBarrier(3.4, 3.4);
+
+    // Gatekeeper cabin
     const cabinGeo = new THREE.BoxGeometry(2.8, 2.6, 2.8);
     const roofGeo = new THREE.ConeGeometry(2.4, 1.0, 4);
     roofGeo.rotateY(Math.PI / 4);
     disposableGeos.push(cabinGeo, roofGeo);
 
     const cabin = new THREE.Mesh(cabinGeo, this.houseWallMat);
-    cabin.position.set(-7.5, 1.0, -5.8);
+    cabin.position.set(7.2, 1.0, -5.8);
     cabin.castShadow = true;
     const roof = new THREE.Mesh(roofGeo, this.houseRoofMat);
-    roof.position.set(-7.5, 2.75, -5.8);
+    roof.position.set(7.2, 2.75, -5.8);
     lcGroup.add(cabin, roof);
 
+    // Waiting Indian Vehicles behind the Phatak barriers!
+    const autoYellowMat = new THREE.MeshStandardMaterial({ color: 0xfacc15, roughness: 0.45 });
+    const autoGreenMat = new THREE.MeshStandardMaterial({ color: 0x15803d, roughness: 0.5 });
+    const truckCabMat = new THREE.MeshStandardMaterial({ color: 0xea580c, roughness: 0.45 });
+    const truckBedMat = new THREE.MeshStandardMaterial({ color: 0x92400e, roughness: 0.75 });
+    const carMat = new THREE.MeshStandardMaterial({ color: 0xe2e8f0, roughness: 0.35 });
+    disposableMats.push(autoYellowMat, autoGreenMat, truckCabMat, truckBedMat, carMat);
+
+    const autoBodyGeo = new THREE.BoxGeometry(1.9, 0.85, 1.25);
+    const autoTopGeo = new THREE.BoxGeometry(1.65, 0.75, 1.2);
+    const truckCabGeo = new THREE.BoxGeometry(2.1, 2.1, 2.2);
+    const truckCargoGeo = new THREE.BoxGeometry(4.4, 2.3, 2.3);
+    const carBodyGeo = new THREE.BoxGeometry(3.8, 0.78, 1.75);
+    const carCabinGeo = new THREE.BoxGeometry(2.1, 0.65, 1.6);
+    disposableGeos.push(autoBodyGeo, autoTopGeo, truckCabGeo, truckCargoGeo, carBodyGeo, carCabinGeo);
+
+    // Auto-Rickshaw waiting on +X side facing tracks
+    const auto = new THREE.Group();
+    const aBase = new THREE.Mesh(autoBodyGeo, autoGreenMat);
+    aBase.position.y = 0.55;
+    const aTop = new THREE.Mesh(autoTopGeo, autoYellowMat);
+    aTop.position.set(0.1, 1.32, 0);
+    auto.add(aBase, aTop);
+    auto.position.set(6.4, 0, 1.4);
+    lcGroup.add(auto);
+
+    // Indian Cargo Truck waiting behind Auto-Rickshaw
+    const truck = new THREE.Group();
+    const tCab = new THREE.Mesh(truckCabGeo, truckCabMat);
+    tCab.position.set(-1.1, 1.15, 0);
+    const tCargo = new THREE.Mesh(truckCargoGeo, truckBedMat);
+    tCargo.position.set(2.2, 1.28, 0);
+    truck.add(tCab, tCargo);
+    truck.position.set(12.2, 0, 1.5);
+    lcGroup.add(truck);
+
+    // Sedan Car waiting on -X side facing tracks
+    const car = new THREE.Group();
+    const cBody = new THREE.Mesh(carBodyGeo, carMat);
+    cBody.position.y = 0.52;
+    const cCab = new THREE.Mesh(carCabinGeo, carMat);
+    cCab.position.set(-0.2, 1.18, 0);
+    car.add(cBody, cCab);
+    car.position.set(-12.6, 0, -1.5);
+    lcGroup.add(car);
+
     group.add(lcGroup);
+    crossings.push({ crossS, rightBoom, leftBoom, angle: 0.12 });
   }
 
   private createSignalAt(
@@ -1032,7 +1137,7 @@ export class Environment {
         if (rand() < 0.25) continue;
         if (nearStation && side > 0) continue;
 
-        const latDist = 11 + rand() * 44;
+        const latDist = side < 0 ? 15 + rand() * 42 : 11 + rand() * 44;
         const f = this.spline.sampleAt(s);
         const ox = side * latDist;
         const hillWave =
@@ -1098,7 +1203,7 @@ export class Environment {
       group.add(pTrunks, pCrowns);
     }
 
-    // 2. Concrete Trackside Poles every 50 m
+    // 2. Concrete Trackside Poles outside double-track corridor every 50 m
     const poleS: number[] = [];
     for (let s = sStart + 25; s < sEnd; s += 50) {
       if (bridge && s > bridge.startS - 5 && s < bridge.endS + 5) continue;
@@ -1110,7 +1215,7 @@ export class Environment {
       for (let i = 0; i < poleS.length; i++) {
         const f = this.spline.sampleAt(poleS[i]);
         basis.makeBasis(f.right, f.up, f.tangent);
-        dummy.position.copy(f.position).addScaledVector(f.right, -3.2).addScaledVector(f.up, 1.8);
+        dummy.position.copy(f.position).addScaledVector(f.right, -8.9).addScaledVector(f.up, 1.8);
         dummy.quaternion.setFromRotationMatrix(basis);
         dummy.scale.set(1, 1, 1);
         dummy.updateMatrix();
@@ -1133,7 +1238,7 @@ export class Environment {
       if (blockLocal < 145 || blockLocal > 2000 - 145) continue;
 
       const f = this.spline.sampleAt(hs);
-      const ox = (h % 2 === 0 ? -1 : 1) * (24 + rand() * 20);
+      const ox = (h % 2 === 0 ? -1 : 1) * (28 + rand() * 20);
       const hy = f.position.y - 0.6;
       const house = new THREE.Mesh(houseWallGeo, this.houseWallMat);
       house.position.set(f.position.x + f.right.x * ox, hy + 1.4, f.position.z + f.right.z * ox);
@@ -1200,7 +1305,7 @@ export class Environment {
       }
     }
 
-    // 6. Yellow-and-Black Kilometer Stones every 200 m
+    // 6. Yellow-and-Black Kilometer Stones every 200 m (outer edge)
     const firstKm = Math.ceil((sStart + 10) / 200) * 200;
     const postGeo = new THREE.BoxGeometry(0.14, 0.85, 0.14);
     const signGeo = new THREE.BoxGeometry(0.44, 0.44, 0.08);
@@ -1235,7 +1340,7 @@ export class Environment {
       postGroup.quaternion.setFromRotationMatrix(basis);
       postGroup.position
         .copy(f.position)
-        .addScaledVector(f.right, -2.55)
+        .addScaledVector(f.right, -8.5)
         .addScaledVector(f.up, -0.35);
 
       group.add(postGroup);
@@ -1272,6 +1377,18 @@ export class Environment {
         );
         sig.haloMat.opacity = haloBaseOpacity;
         sig.halo.scale.setScalar(this.weather === 'night' ? 2.2 : 1.45);
+      }
+    }
+  }
+
+  private updateCrossings(trainS: number, dt: number): void {
+    for (const chunk of this.chunks.values()) {
+      for (const cr of chunk.crossings) {
+        const shouldClose = trainS > cr.crossS - 270 && trainS < cr.crossS + 175;
+        const targetAngle = shouldClose ? Math.PI * 0.48 : 0.12;
+        cr.angle += (targetAngle - cr.angle) * Math.min(1, dt * 3.8);
+        cr.rightBoom.rotation.x = cr.angle;
+        cr.leftBoom.rotation.x = -cr.angle;
       }
     }
   }
@@ -1315,6 +1432,7 @@ export class Environment {
   ): void {
     this.updateStreaming(trainS);
     this.updateSignalAspects(activeStationIndex, stationCleared);
+    this.updateCrossings(trainS, dt);
     this.updateRain(cameraPos, dt);
 
     this.skyDome.position.copy(cameraPos);

@@ -174,6 +174,128 @@ export class StationManager {
       group.add(lamp, bench);
     }
 
+    // Stylized platform lamp posts along open ends of the platform (y ~ 4.4 m)
+    const lampPostGeo = getSharedBoxGeo(0.11, 3.55, 0.11);
+    const lampArmGeo = getSharedBoxGeo(0.85, 0.08, 0.09);
+    const lampHeadGeo = getSharedBoxGeo(0.46, 0.12, 0.22);
+    const lampPoleMat = getSharedSteelMat();
+    const lampPostZPositions = [-60, -47, 54, 65];
+    for (const lz of lampPostZPositions) {
+      const post = new THREE.Mesh(lampPostGeo, lampPoleMat);
+      post.position.set(3.05, platformTopY + 1.775, lz);
+      const arm = new THREE.Mesh(lampArmGeo, lampPoleMat);
+      arm.position.set(2.68, platformTopY + 3.52, lz);
+      const head = new THREE.Mesh(lampHeadGeo, this.lampMat);
+      head.position.set(2.38, platformTopY + 3.46, lz);
+      group.add(post, arm, head);
+    }
+
+    // Double-track-spanning Overhead Footbridge (FOB) at z = 44 (clears shelter end at +38 & WAP-7 panto at 5.8 m)
+    const fobZ = 44;
+    const fobDeckY = 6.28;
+    const fobSpanMinX = -9.8;
+    const fobSpanMaxX = 6.8;
+    const fobLen = fobSpanMaxX - fobSpanMinX;
+    const fobCenterX = (fobSpanMinX + fobSpanMaxX) * 0.5;
+    const fobSteelMat = getSharedFobSteelMat();
+    const fobDeckMat = getSharedFobDeckMat();
+
+    const deck = new THREE.Mesh(getSharedBoxGeo(fobLen, 0.24, 3.1), fobDeckMat);
+    deck.position.set(fobCenterX, fobDeckY + 0.12, fobZ);
+    deck.castShadow = true;
+    group.add(deck);
+
+    // Side lattice/parapet walls & top tie beams across the double track
+    const sideRailGeo = getSharedBoxGeo(fobLen, 1.05, 0.12);
+    const topChordGeo = getSharedBoxGeo(fobLen, 0.12, 0.16);
+    for (const zOff of [-1.48, 1.48]) {
+      const sideRail = new THREE.Mesh(sideRailGeo, fobSteelMat);
+      sideRail.position.set(fobCenterX, fobDeckY + 0.72, fobZ + zOff);
+      group.add(sideRail);
+      const topChord = new THREE.Mesh(topChordGeo, fobSteelMat);
+      topChord.position.set(fobCenterX, fobDeckY + 1.28, fobZ + zOff);
+      group.add(topChord);
+    }
+
+    // Vertical support columns outside track clearance (far left cess -9.6, platform +6.6)
+    const leftCol = new THREE.Mesh(getSharedBoxGeo(0.32, fobDeckY + 0.2, 0.32), fobSteelMat);
+    leftCol.position.set(-9.6, (fobDeckY + 0.2) * 0.5, fobZ);
+    const rightCol = new THREE.Mesh(getSharedBoxGeo(0.32, fobDeckY - platformTopY + 0.2, 0.32), fobSteelMat);
+    rightCol.position.set(6.6, platformTopY + (fobDeckY - platformTopY + 0.2) * 0.5, fobZ);
+    group.add(leftCol, rightCol);
+
+    // Staircases descending along +Z from the FOB deck on both sides
+    const platStairH = fobDeckY - platformTopY;
+    const platStairLen = 7.4;
+    const platStairDiag = Math.hypot(platStairH, platStairLen);
+    const platStair = new THREE.Mesh(getSharedBoxGeo(1.75, 0.32, platStairDiag), fobSteelMat);
+    platStair.position.set(6.6, platformTopY + platStairH * 0.5, fobZ + 1.55 + platStairLen * 0.5);
+    platStair.rotation.x = Math.atan2(platStairH, platStairLen);
+    const leftStairH = fobDeckY;
+    const leftStairLen = 8.4;
+    const leftStairDiag = Math.hypot(leftStairH, leftStairLen);
+    const leftStair = new THREE.Mesh(getSharedBoxGeo(1.75, 0.32, leftStairDiag), fobSteelMat);
+    leftStair.position.set(-9.6, leftStairH * 0.5, fobZ + 1.55 + leftStairLen * 0.5);
+    leftStair.rotation.x = Math.atan2(leftStairH, leftStairLen);
+    group.add(platStair, leftStair);
+
+    // InstancedMesh waiting passengers along the platform
+    const paxCount = 34;
+    const legGeo = getSharedBoxGeo(0.28, 0.78, 0.22);
+    const torsoGeo = getSharedBoxGeo(0.38, 0.62, 0.26);
+    const headGeo = getSharedBoxGeo(0.22, 0.24, 0.22);
+    const paxMat = getSharedPassengerMat();
+    const legsInst = new THREE.InstancedMesh(legGeo, paxMat, paxCount);
+    const torsoInst = new THREE.InstancedMesh(torsoGeo, paxMat, paxCount);
+    const headInst = new THREE.InstancedMesh(headGeo, paxMat, paxCount);
+
+    const dummy = new THREE.Object3D();
+    const shirtPalette = [
+      0xd9483b, 0x2b6cb0, 0x2f855a, 0xd69e2e, 0x805ad5, 0xe8e2d5, 0xc05621, 0x319795,
+    ];
+    const pantPalette = [0x1e2530, 0x2d3748, 0x3c342e, 0x1a202c, 0x4a5568];
+    const skinPalette = [0x8d5524, 0xa5693d, 0xc68642, 0x6f431d];
+    const tmpColor = new THREE.Color();
+
+    for (let i = 0; i < paxCount; i++) {
+      // Deterministic pseudo-random spread clear of FOB stairs (z 42..55, x > 5.4)
+      const h1 = Math.sin((i + 1) * 12.9898) * 43758.5453;
+      const r1 = h1 - Math.floor(h1);
+      const h2 = Math.sin((i + 1) * 78.233) * 43758.5453;
+      const r2 = h2 - Math.floor(h2);
+      const pz = -58 + r1 * 116;
+      let px = 2.85 + r2 * 3.1;
+      if (pz > 41 && pz < 56 && px > 5.2) px = 3.2 + (i % 3) * 0.45;
+      const yaw = ((i * 1.7) % (Math.PI * 2)) - Math.PI;
+      const hScale = 0.92 + (i % 5) * 0.035;
+
+      dummy.position.set(px, platformTopY + 0.39 * hScale, pz);
+      dummy.rotation.set(0, yaw, 0);
+      dummy.scale.set(1, hScale, 1);
+      dummy.updateMatrix();
+      legsInst.setMatrixAt(i, dummy.matrix);
+      legsInst.setColorAt(i, tmpColor.setHex(pantPalette[i % pantPalette.length]));
+
+      dummy.position.set(px, platformTopY + 1.09 * hScale, pz);
+      dummy.scale.set(1, hScale, 1);
+      dummy.updateMatrix();
+      torsoInst.setMatrixAt(i, dummy.matrix);
+      torsoInst.setColorAt(i, tmpColor.setHex(shirtPalette[i % shirtPalette.length]));
+
+      dummy.position.set(px, platformTopY + 1.54 * hScale, pz);
+      dummy.scale.set(1, hScale, 1);
+      dummy.updateMatrix();
+      headInst.setMatrixAt(i, dummy.matrix);
+      headInst.setColorAt(i, tmpColor.setHex(skinPalette[i % skinPalette.length]));
+    }
+    legsInst.instanceMatrix.needsUpdate = true;
+    if (legsInst.instanceColor) legsInst.instanceColor.needsUpdate = true;
+    torsoInst.instanceMatrix.needsUpdate = true;
+    if (torsoInst.instanceColor) torsoInst.instanceColor.needsUpdate = true;
+    headInst.instanceMatrix.needsUpdate = true;
+    if (headInst.instanceColor) headInst.instanceColor.needsUpdate = true;
+    group.add(legsInst, torsoInst, headInst);
+
     // Yellow-and-Black Station Nameboards
     const boardTex = createStationBoardTexture(def.english, def.hindi, def.subtext);
     const boardFaceMat = new THREE.MeshStandardMaterial({
@@ -324,3 +446,63 @@ export class StationManager {
     }
   }
 }
+
+const sharedBoxGeos = new Map<string, THREE.BoxGeometry>();
+function getSharedBoxGeo(w: number, h: number, d: number): THREE.BoxGeometry {
+  const key = `${w.toFixed(3)}_${h.toFixed(3)}_${d.toFixed(3)}`;
+  let geo = sharedBoxGeos.get(key);
+  if (!geo) {
+    geo = new THREE.BoxGeometry(w, h, d);
+    sharedBoxGeos.set(key, geo);
+  }
+  return geo;
+}
+
+let sharedSteelMat: THREE.MeshStandardMaterial | null = null;
+function getSharedSteelMat(): THREE.MeshStandardMaterial {
+  if (!sharedSteelMat) {
+    sharedSteelMat = new THREE.MeshStandardMaterial({
+      color: 0x3b444e,
+      roughness: 0.45,
+      metalness: 0.7,
+    });
+  }
+  return sharedSteelMat;
+}
+
+let sharedFobSteelMat: THREE.MeshStandardMaterial | null = null;
+function getSharedFobSteelMat(): THREE.MeshStandardMaterial {
+  if (!sharedFobSteelMat) {
+    sharedFobSteelMat = new THREE.MeshStandardMaterial({
+      color: 0x2c4b6e,
+      roughness: 0.52,
+      metalness: 0.62,
+    });
+  }
+  return sharedFobSteelMat;
+}
+
+let sharedFobDeckMat: THREE.MeshStandardMaterial | null = null;
+function getSharedFobDeckMat(): THREE.MeshStandardMaterial {
+  if (!sharedFobDeckMat) {
+    sharedFobDeckMat = new THREE.MeshStandardMaterial({
+      color: 0x5c626a,
+      roughness: 0.85,
+      metalness: 0.1,
+    });
+  }
+  return sharedFobDeckMat;
+}
+
+let sharedPassengerMat: THREE.MeshStandardMaterial | null = null;
+function getSharedPassengerMat(): THREE.MeshStandardMaterial {
+  if (!sharedPassengerMat) {
+    sharedPassengerMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      roughness: 0.78,
+      metalness: 0.05,
+    });
+  }
+  return sharedPassengerMat;
+}
+
