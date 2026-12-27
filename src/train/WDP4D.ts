@@ -5,6 +5,7 @@ import {
   createLocoCabSideTexture,
   createLocoFrontNoseTexture,
   createLocoHoodSideTexture,
+  createLocoPBRMaps,
   createSmokeParticleTexture,
   createSparkTexture,
   LOCO_PALETTES,
@@ -81,9 +82,11 @@ export class WDP4D {
   private readonly headlightConeMats: THREE.MeshBasicMaterial[] = [];
   private readonly frontHaloMat: THREE.SpriteMaterial | null = null;
 
-  // Particle pools
+  // Particle pools (exhaust smoke, derailment gravel dust, flange sparks)
   private readonly smokeParticles: SmokeParticle[] = [];
   private smokeAccum = 0;
+  private readonly dustParticles: SmokeParticle[] = [];
+  private dustAccum = 0;
 
   private readonly sparkGeo: THREE.BufferGeometry;
   private readonly sparkPositions: Float32Array;
@@ -97,7 +100,7 @@ export class WDP4D {
   constructor(scene: THREE.Scene) {
     this.root.add(this.bodyGroup);
 
-    // Pre-generate crisp canvas liveries for all 3 locomotives
+    // Pre-generate crisp canvas liveries & PBR maps for all 3 locomotives
     for (const id of ['wdp4d_ers', 'wdp4d_bgkt', 'wap7_gzb'] as LocoId[]) {
       this.liveryTextures.set(id, {
         hood: createLocoHoodSideTexture(id),
@@ -106,49 +109,56 @@ export class WDP4D {
       });
     }
     const defaultTex = this.liveryTextures.get('wdp4d_ers')!;
+    const pbrMaps = createLocoPBRMaps();
     const chevronTex = createChevronTexture();
 
     this.lowerBodyMat = new THREE.MeshStandardMaterial({
       color: 0xff621a,
-      metalness: 0.28,
-      roughness: 0.4,
+      metalness: 0.34,
+      roughness: 0.36,
+      envMapIntensity: 1.15,
     });
     this.upperCabMat = new THREE.MeshStandardMaterial({
       color: 0xf8f0df,
-      metalness: 0.2,
-      roughness: 0.42,
+      metalness: 0.24,
+      roughness: 0.38,
+      envMapIntensity: 1.1,
     });
     this.roofMat = new THREE.MeshStandardMaterial({
       color: 0x32373e,
-      metalness: 0.48,
-      roughness: 0.56,
+      metalness: 0.52,
+      roughness: 0.5,
+      envMapIntensity: 1.0,
     });
     const chassisMat = new THREE.MeshStandardMaterial({
       color: 0x222529,
       metalness: 0.58,
-      roughness: 0.54,
+      roughness: 0.52,
     });
     const bogieSteelMat = new THREE.MeshStandardMaterial({
       color: 0x2d3035,
       metalness: 0.64,
-      roughness: 0.5,
+      roughness: 0.48,
     });
     const wheelSteelMat = new THREE.MeshStandardMaterial({
-      color: 0x646a72,
-      metalness: 0.86,
-      roughness: 0.25,
+      color: 0x6a7078,
+      metalness: 0.88,
+      roughness: 0.22,
+      envMapIntensity: 1.35,
     });
     const chromeMat = new THREE.MeshStandardMaterial({
-      color: 0xd8dde4,
-      metalness: 0.88,
-      roughness: 0.2,
+      color: 0xdce1e8,
+      metalness: 0.9,
+      roughness: 0.18,
+      envMapIntensity: 1.4,
     });
     const glassMat = new THREE.MeshStandardMaterial({
-      color: 0x101c24,
-      metalness: 0.85,
-      roughness: 0.08,
+      color: 0x101e29,
+      metalness: 0.9,
+      roughness: 0.05,
       transparent: true,
-      opacity: 0.58,
+      opacity: 0.56,
+      envMapIntensity: 1.55,
     });
     const grilleMat = new THREE.MeshStandardMaterial({
       color: 0x17191c,
@@ -157,18 +167,24 @@ export class WDP4D {
     });
     this.hoodSideMat = new THREE.MeshStandardMaterial({
       map: defaultTex.hood,
-      metalness: 0.28,
-      roughness: 0.42,
+      bumpMap: pbrMaps.bumpMap,
+      bumpScale: 0.015,
+      roughnessMap: pbrMaps.roughnessMap,
+      roughness: 0.92,
+      metalness: 0.34,
+      envMapIntensity: 1.15,
     });
     this.cabSideMat = new THREE.MeshStandardMaterial({
       map: defaultTex.cab,
-      metalness: 0.26,
-      roughness: 0.42,
+      metalness: 0.32,
+      roughness: 0.38,
+      envMapIntensity: 1.15,
     });
     this.frontNoseMat = new THREE.MeshStandardMaterial({
       map: defaultTex.nose,
-      metalness: 0.28,
-      roughness: 0.42,
+      metalness: 0.32,
+      roughness: 0.38,
+      envMapIntensity: 1.15,
     });
     const chevronMat = new THREE.MeshStandardMaterial({
       map: chevronTex,
@@ -253,6 +269,29 @@ export class WDP4D {
         age: 0,
         maxAge: 1,
         baseScale: 0.3,
+        active: false,
+      });
+    }
+
+    // Derailment Gravel & Embankment Dust Cloud Pool (rich earthy brown clouds)
+    const dustColors = [0x7a5b3e, 0x8d6a49, 0x6b4e33];
+    for (let i = 0; i < 96; i++) {
+      const mat = new THREE.SpriteMaterial({
+        map: smokeTex,
+        color: dustColors[i % dustColors.length],
+        transparent: true,
+        opacity: 0,
+        depthWrite: false,
+      });
+      const sprite = new THREE.Sprite(mat);
+      sprite.visible = false;
+      scene.add(sprite);
+      this.dustParticles.push({
+        mesh: sprite,
+        vel: new THREE.Vector3(),
+        age: 0,
+        maxAge: 1,
+        baseScale: 1.25,
         active: false,
       });
     }
@@ -424,18 +463,45 @@ export class WDP4D {
 
     // Diesel-specific flared radiator roof + 3 cooling fans + exhaust stack
     this.bodyGroup.add(this.dieselRoofGroup);
-    const flareRoof = new THREE.Mesh(new THREE.BoxGeometry(2.54, 0.36, 9.6), darkRoofMat);
-    flareRoof.position.set(0, 3.84, -0.4);
+    const flareShape = new THREE.Shape();
+    flareShape.moveTo(-1.12, 3.48);
+    flareShape.lineTo(-1.32, 3.82);
+    flareShape.quadraticCurveTo(0, 4.14, 1.32, 3.82);
+    flareShape.lineTo(1.12, 3.48);
+    flareShape.closePath();
+
+    const flareGeo = new THREE.ExtrudeGeometry(flareShape, {
+      depth: 9.4,
+      bevelEnabled: true,
+      bevelThickness: 0.14,
+      bevelSize: 0.06,
+      bevelSegments: 2,
+      curveSegments: 8,
+    });
+    flareGeo.translate(0, 0, -4.7);
+    const flareRoof = new THREE.Mesh(flareGeo, darkRoofMat);
+    flareRoof.position.set(0, 0, -0.4);
     flareRoof.castShadow = true;
     this.dieselRoofGroup.add(flareRoof);
 
-    const skirtGeo = new THREE.BoxGeometry(0.18, 0.36, 9.6);
-    for (const sx of [-1.22, 1.22]) {
-      const skirt = new THREE.Mesh(skirtGeo, darkRoofMat);
-      skirt.position.set(sx, 3.68, -0.4);
-      skirt.rotation.z = sx > 0 ? -0.35 : 0.35;
-      this.dieselRoofGroup.add(skirt);
-    }
+    // Rounded longitudinal hood top spine along forward & rear ends
+    const hoodCrownShape = new THREE.Shape();
+    hoodCrownShape.moveTo(-1.12, 3.74);
+    hoodCrownShape.quadraticCurveTo(0, 4.04, 1.12, 3.74);
+    hoodCrownShape.lineTo(1.12, 3.68);
+    hoodCrownShape.lineTo(-1.12, 3.68);
+    hoodCrownShape.closePath();
+    const hoodCrownGeo = new THREE.ExtrudeGeometry(hoodCrownShape, {
+      depth: 15.2,
+      bevelEnabled: true,
+      bevelThickness: 0.1,
+      bevelSize: 0.04,
+      bevelSegments: 2,
+      curveSegments: 6,
+    });
+    hoodCrownGeo.translate(0, 0, -7.6);
+    const hoodCrown = new THREE.Mesh(hoodCrownGeo, darkRoofMat);
+    this.dieselRoofGroup.add(hoodCrown);
 
     const rearGrille = new THREE.Mesh(new THREE.BoxGeometry(2.38, 0.14, 3.2), grilleMat);
     rearGrille.position.set(0, 3.94, -5.6);
@@ -475,11 +541,11 @@ export class WDP4D {
     stack.position.set(0, 4.08, 0.9);
     this.dieselRoofGroup.add(stack);
 
-    // Electric WAP-7 Full-Width Carbody Shell + Raised Roof Pantograph
+    // Electric WAP-7 Full-Width Carbody Shell + Beveled Curved Roof + Raised Pantograph
     this.bodyGroup.add(this.electricRoofGroup);
     this.electricRoofGroup.visible = false;
 
-    const elecBody = new THREE.Mesh(new THREE.BoxGeometry(2.92, 2.66, 15.6), [
+    const elecBody = new THREE.Mesh(new THREE.BoxGeometry(2.92, 2.62, 15.6), [
       hoodSideMat,
       hoodSideMat,
       darkRoofMat,
@@ -487,12 +553,27 @@ export class WDP4D {
       darkRoofMat,
       darkRoofMat,
     ]);
-    elecBody.position.set(0, 2.7, 0);
+    elecBody.position.set(0, 2.68, 0);
     elecBody.castShadow = true;
     this.electricRoofGroup.add(elecBody);
 
-    const elecRoof = new THREE.Mesh(new THREE.BoxGeometry(2.58, 0.22, 15.4), darkRoofMat);
-    elecRoof.position.set(0, 4.12, 0);
+    const elecRoofShape = new THREE.Shape();
+    elecRoofShape.moveTo(-1.45, 3.92);
+    elecRoofShape.quadraticCurveTo(0, 4.26, 1.45, 3.92);
+    elecRoofShape.lineTo(1.45, 3.84);
+    elecRoofShape.lineTo(-1.45, 3.84);
+    elecRoofShape.closePath();
+    const elecRoofGeo = new THREE.ExtrudeGeometry(elecRoofShape, {
+      depth: 15.2,
+      bevelEnabled: true,
+      bevelThickness: 0.14,
+      bevelSize: 0.06,
+      bevelSegments: 2,
+      curveSegments: 8,
+    });
+    elecRoofGeo.translate(0, 0, -7.6);
+    const elecRoof = new THREE.Mesh(elecRoofGeo, darkRoofMat);
+    elecRoof.castShadow = true;
     this.electricRoofGroup.add(elecRoof);
 
     // High-voltage roof busbar + ceramic insulators
@@ -592,8 +673,8 @@ export class WDP4D {
       const cab = new THREE.Group();
       const isFront = dir === 1;
 
-      // Lower front nose apron (y = 1.38 to 2.46, z = 0 to 2.8)
-      const noseGeo = new THREE.BoxGeometry(2.96, 1.08, 2.75);
+      // Lower front nose apron with rounded vertical corners & sloped aerodynamic brow fairing
+      const noseGeo = new THREE.BoxGeometry(2.84, 1.06, 2.74);
       const nose = new THREE.Mesh(noseGeo, [
         cabSideMat,
         cabSideMat,
@@ -605,6 +686,34 @@ export class WDP4D {
       nose.position.set(0, 1.92, 1.38);
       nose.castShadow = true;
       cab.add(nose);
+
+      const bullnoseGeo = new THREE.CylinderGeometry(0.14, 0.14, 1.06, 10);
+      for (const bx of [-1.36, 1.36]) {
+        const corner = new THREE.Mesh(bullnoseGeo, orangeMat);
+        corner.position.set(bx, 1.92, 2.66);
+        cab.add(corner);
+      }
+
+      // Sloped beveled transition deck from cab windshield base down to nose tip
+      const browShape = new THREE.Shape();
+      browShape.moveTo(2.15, 2.44);
+      browShape.lineTo(2.58, 2.58);
+      browShape.lineTo(2.8, 2.38);
+      browShape.lineTo(2.15, 2.32);
+      browShape.closePath();
+      const browGeo = new THREE.ExtrudeGeometry(browShape, {
+        depth: 2.72,
+        bevelEnabled: true,
+        bevelThickness: 0.08,
+        bevelSize: 0.04,
+        bevelSegments: 2,
+      });
+      // Shape is in (Z, Y) -> rotateY(-PI/2) maps +X_shape -> +Z, +Z_depth -> -X
+      browGeo.rotateY(-Math.PI / 2);
+      browGeo.translate(1.36, 0, 0);
+      const browMesh = new THREE.Mesh(browGeo, creamMat);
+      browMesh.castShadow = true;
+      cab.add(browMesh);
 
       // Sloped upper cab side walls
       const sideWallGeo = new THREE.BoxGeometry(0.14, 1.48, 2.55);
@@ -709,20 +818,26 @@ export class WDP4D {
         cab.add(this.brakeLeverPivot);
       }
 
-      const cabRoof = new THREE.Mesh(
-        new THREE.BoxGeometry(2.86, 0.24, 2.38),
-        creamMat
-      );
-      cabRoof.position.set(0, 4.02, 1.15);
+      // Smooth curved beveled Cab Roof (replaces stacked boxes)
+      const cabRoofShape = new THREE.Shape();
+      cabRoofShape.moveTo(-1.46, 3.88);
+      cabRoofShape.quadraticCurveTo(0, 4.3, 1.46, 3.88);
+      cabRoofShape.lineTo(1.46, 3.8);
+      cabRoofShape.lineTo(-1.46, 3.8);
+      cabRoofShape.closePath();
+
+      const cabRoofGeo = new THREE.ExtrudeGeometry(cabRoofShape, {
+        depth: 2.26,
+        bevelEnabled: true,
+        bevelThickness: 0.14,
+        bevelSize: 0.06,
+        bevelSegments: 3,
+        curveSegments: 8,
+      });
+      const cabRoof = new THREE.Mesh(cabRoofGeo, creamMat);
+      cabRoof.position.set(0, 0, 0.06);
       cabRoof.castShadow = true;
       cab.add(cabRoof);
-
-      const roofCap = new THREE.Mesh(
-        new THREE.BoxGeometry(2.42, 0.16, 2.25),
-        creamMat
-      );
-      roofCap.position.set(0, 4.18, 1.15);
-      cab.add(roofCap);
 
       const wsGroup = new THREE.Group();
       wsGroup.position.set(0, 3.22, 2.48);
@@ -730,42 +845,50 @@ export class WDP4D {
 
       for (const px of [-1.38, 0, 1.38]) {
         const pillar = new THREE.Mesh(
-          new THREE.BoxGeometry(0.16, 1.35, 0.14),
+          new THREE.BoxGeometry(0.16, 1.35, 0.16),
           creamMat
         );
         pillar.position.set(px, 0, 0);
         wsGroup.add(pillar);
       }
       const topHeader = new THREE.Mesh(
-        new THREE.BoxGeometry(2.92, 0.2, 0.16),
+        new THREE.BoxGeometry(2.94, 0.2, 0.18),
         creamMat
       );
       topHeader.position.set(0, 0.62, 0);
       wsGroup.add(topHeader);
 
       const botHeader = new THREE.Mesh(
-        new THREE.BoxGeometry(2.92, 0.18, 0.18),
+        new THREE.BoxGeometry(2.94, 0.18, 0.18),
         creamMat
       );
       botHeader.position.set(0, -0.62, 0);
       wsGroup.add(botHeader);
 
       for (const wx of [-0.68, 0.68]) {
+        // Recessed reflective dark glass behind outer window molding & wipers
         const glass = new THREE.Mesh(
           new THREE.PlaneGeometry(1.16, 1.04),
           glassMat
         );
-        glass.position.set(wx, 0, 0.02);
+        glass.position.set(wx, 0, -0.025);
         wsGroup.add(glass);
 
         const frameTop = new THREE.Mesh(
-          new THREE.BoxGeometry(1.16, 0.03, 0.03),
+          new THREE.BoxGeometry(1.2, 0.04, 0.05),
           grilleMat
         );
-        frameTop.position.set(wx, 0.48, 0.06);
+        frameTop.position.set(wx, 0.49, 0.04);
         const frameBot = frameTop.clone();
-        frameBot.position.set(wx, -0.48, 0.06);
-        wsGroup.add(frameTop, frameBot);
+        frameBot.position.set(wx, -0.49, 0.04);
+        const frameLeft = new THREE.Mesh(
+          new THREE.BoxGeometry(0.04, 1.02, 0.05),
+          grilleMat
+        );
+        frameLeft.position.set(wx - 0.58, 0, 0.04);
+        const frameRight = frameLeft.clone();
+        frameRight.position.set(wx + 0.58, 0, 0.04);
+        wsGroup.add(frameTop, frameBot, frameLeft, frameRight);
 
         for (let b = -0.48; b <= 0.48; b += 0.16) {
           const bar = new THREE.Mesh(
@@ -1029,7 +1152,9 @@ export class WDP4D {
     bounceY: number,
     swayX: number,
     pitchRad: number,
-    emitSparks: boolean
+    emitSparks: boolean,
+    emitBallastDust = false,
+    sparkMultiplier = 1
   ): void {
     this.bodyGroup.position.set(swayX, bounceY, 0);
     this.bodyGroup.rotation.set(pitchRad, 0, rollRad);
@@ -1110,7 +1235,8 @@ export class WDP4D {
     }
 
     this.updateSmoke(dt, speedMs, throttleNotch);
-    this.updateSparks(dt, Math.max(speedMs, wheelSpinMs), emitSparks);
+    this.updateDust(dt, speedMs, emitBallastDust);
+    this.updateSparks(dt, Math.max(speedMs, wheelSpinMs), emitSparks, sparkMultiplier);
   }
 
   private updateSmoke(dt: number, speedMs: number, notch: number): void {
@@ -1183,9 +1309,72 @@ export class WDP4D {
     }
   }
 
-  private updateSparks(dt: number, speedMs: number, emitSparks: boolean): void {
+  public clearParticles(): void {
+    for (const p of this.dustParticles) {
+      p.active = false;
+      p.mesh.visible = false;
+    }
+    for (let i = 0; i < this.sparkPool.length; i++) {
+      this.sparkPool[i].active = false;
+      this.sparkPositions[i * 3 + 1] = -999;
+    }
+    this.sparkGeo.attributes.position.needsUpdate = true;
+  }
+
+  private updateDust(dt: number, speedMs: number, emitDust: boolean): void {
+    if (emitDust && speedMs > 0.6) {
+      const rate = Math.min(72, 24 + speedMs * 2.1);
+      this.dustAccum += dt * rate;
+      while (this.dustAccum >= 1) {
+        this.dustAccum -= 1;
+        const p = this.dustParticles.find((item) => !item.active);
+        if (!p) break;
+        p.active = true;
+        p.age = 0;
+        p.maxAge = 1.15 + Math.random() * 0.85;
+        p.baseScale = 1.15 + Math.random() * 0.85;
+        p.mesh.visible = true;
+
+        const bogie = Math.random() < 0.55 ? this.frontBogie : this.rearBogie;
+        const side = (Math.random() < 0.5 ? -1 : 1) * (1.0 + Math.random() * 0.85);
+        const worldPos = new THREE.Vector3(side, 0.2 + Math.random() * 0.35, (Math.random() - 0.5) * 6.0);
+        bogie.localToWorld(worldPos);
+        p.mesh.position.copy(worldPos);
+
+        const right = new THREE.Vector3(1, 0, 0).applyQuaternion(this.root.quaternion);
+        p.vel
+          .copy(right)
+          .multiplyScalar((side > 0 ? 1 : -1) * (1.8 + Math.random() * 2.8));
+        p.vel.y = 1.9 + Math.random() * 2.8;
+      }
+    }
+
+    for (let i = 0; i < this.dustParticles.length; i++) {
+      const p = this.dustParticles[i];
+      if (!p.active) continue;
+      p.age += dt;
+      if (p.age >= p.maxAge) {
+        p.active = false;
+        p.mesh.visible = false;
+        continue;
+      }
+      const t = p.age / p.maxAge;
+      p.mesh.position.addScaledVector(p.vel, dt);
+      p.vel.multiplyScalar(Math.max(0, 1 - 1.45 * dt));
+      const scale = p.baseScale * (1 + t * 3.3);
+      p.mesh.scale.set(scale, scale, 1);
+      p.mesh.material.opacity = 0.64 * Math.sin(t * Math.PI);
+    }
+  }
+
+  private updateSparks(
+    dt: number,
+    speedMs: number,
+    emitSparks: boolean,
+    multiplier = 1
+  ): void {
     if (emitSparks && speedMs > 1.2) {
-      this.sparkAccum += dt * 110;
+      this.sparkAccum += dt * 110 * multiplier;
       const forward = new THREE.Vector3(0, 0, 1).applyQuaternion(this.root.quaternion);
       const right = new THREE.Vector3(1, 0, 0).applyQuaternion(this.root.quaternion);
 

@@ -2,14 +2,16 @@ import * as THREE from 'three';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import {
   ADJACENT_TRACK_OFFSET,
-  curvatureToSpeedLimitKmh,
   HALF_GAUGE,
   STATION_INTERVAL_M,
   TrackSpline,
+  ZONE_LEN_M,
 } from './TrackSpline';
 import {
   createBallastTexture,
   createConcreteTexture,
+  createCrossingBarrierTexture,
+  createCrossingRoadTexture,
   createKmPostTexture,
   createSparkTexture,
   createSpeedBoardTexture,
@@ -36,6 +38,12 @@ interface CrossingHandle {
   crossS: number;
   rightBoom: THREE.Group;
   leftBoom: THREE.Group;
+  beaconLeft: THREE.Mesh;
+  beaconRight: THREE.Mesh;
+  beaconMat: THREE.MeshBasicMaterial;
+  beaconHaloLeft: THREE.Sprite;
+  beaconHaloRight: THREE.Sprite;
+  beaconHaloMat: THREE.SpriteMaterial;
   angle: number;
 }
 
@@ -53,7 +61,7 @@ interface StreamedChunk {
  * Endless chunk-streamed railway world optimized for 60 FPS on Android:
  * - Supports Daylight, Golden Sunset, Night Mode (stars + emissive signals), and Monsoon Rain (streaks + mist)
  * - Streams 250m track & countryside chunks with organic irregular fields & grassy embankments
- * - Active 3-aspect railway signals, curve speed boards, level crossings, steel truss bridges, and trees
+ * - Active 3-aspect railway signals, 350m curve speed boards, level crossings, thick steel-truss bridges, and trees
  */
 export class Environment {
   public readonly worldGroup = new THREE.Group();
@@ -67,6 +75,8 @@ export class Environment {
   private readonly rainLines: THREE.LineSegments;
   private readonly rainPositions: Float32Array;
   private readonly sunDir = new THREE.Vector3(0.55, 0.42, 0.72).normalize();
+  private pmremGen: THREE.PMREMGenerator | null = null;
+  private envRenderTarget: THREE.WebGLRenderTarget | null = null;
 
   public weather: WeatherMode = 'day';
   private readonly chunks = new Map<number, StreamedChunk>();
@@ -229,14 +239,14 @@ export class Environment {
     this.yellowLampMat = new THREE.MeshBasicMaterial({ color: 0xffd60a });
     this.redLampMat = new THREE.MeshBasicMaterial({ color: 0xff3b30 });
     this.roadMat = new THREE.MeshStandardMaterial({
-      color: 0x424549,
-      roughness: 0.9,
+      map: createCrossingRoadTexture(),
+      roughness: 0.88,
       metalness: 0.05,
     });
     this.barrierYellowMat = new THREE.MeshStandardMaterial({
-      color: 0xf59e0b,
-      roughness: 0.55,
-      metalness: 0.2,
+      map: createCrossingBarrierTexture(),
+      roughness: 0.45,
+      metalness: 0.25,
     });
     this.houseWallMat = new THREE.MeshStandardMaterial({
       color: 0xefe3c8,
@@ -494,6 +504,64 @@ export class Environment {
       // Wet glistening rails in rain!
       this.railMat.roughness = 0.11;
     }
+
+    this.refreshPMREMEnvMap();
+  }
+
+  public initPMREM(renderer: THREE.WebGLRenderer): void {
+    this.pmremGen = new THREE.PMREMGenerator(renderer);
+    this.pmremGen.compileEquirectangularShader();
+    this.refreshPMREMEnvMap();
+  }
+
+  private refreshPMREMEnvMap(): void {
+    if (!this.pmremGen) return;
+
+    const canvas = document.createElement('canvas');
+    canvas.width = 128;
+    canvas.height = 64;
+    const ctx = canvas.getContext('2d')!;
+    const grad = ctx.createLinearGradient(0, 0, 0, 64);
+
+    if (this.weather === 'day') {
+      grad.addColorStop(0, '#3a86d4');
+      grad.addColorStop(0.45, '#b8ddf5');
+      grad.addColorStop(0.52, '#edf4fa');
+      grad.addColorStop(0.56, '#758c58');
+      grad.addColorStop(1, '#3b4928');
+    } else if (this.weather === 'sunset') {
+      grad.addColorStop(0, '#2a4a82');
+      grad.addColorStop(0.42, '#db9b6e');
+      grad.addColorStop(0.52, '#ffcf86');
+      grad.addColorStop(0.56, '#6e5c3e');
+      grad.addColorStop(1, '#30281b');
+    } else if (this.weather === 'night') {
+      grad.addColorStop(0, '#040914');
+      grad.addColorStop(0.46, '#13223b');
+      grad.addColorStop(0.52, '#223659');
+      grad.addColorStop(0.56, '#0e1622');
+      grad.addColorStop(1, '#070b12');
+    } else {
+      grad.addColorStop(0, '#4e5d6e');
+      grad.addColorStop(0.46, '#8495a6');
+      grad.addColorStop(0.52, '#b0bcc8');
+      grad.addColorStop(0.56, '#485942');
+      grad.addColorStop(1, '#2a3625');
+    }
+
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, 128, 64);
+
+    const eqTex = new THREE.CanvasTexture(canvas);
+    eqTex.mapping = THREE.EquirectangularReflectionMapping;
+    eqTex.colorSpace = THREE.SRGBColorSpace;
+    const rt = this.pmremGen.fromEquirectangular(eqTex);
+    eqTex.dispose();
+
+    const prevRt = this.envRenderTarget;
+    this.envRenderTarget = rt;
+    this.scene.environment = rt.texture;
+    if (prevRt) prevRt.dispose();
   }
 
   public reset(anchorS = 190): void {
@@ -849,14 +917,27 @@ export class Environment {
   ): void {
     const spanStep = 10;
     const bridgeCenterOx = ADJACENT_TRACK_OFFSET * 0.5; // -2.7 m centered over both tracks
-    const bridgeWidth = 10.6;
-    const deckGeo = new THREE.BoxGeometry(bridgeWidth, 0.72, spanStep + 0.35);
-    const sideChordGeo = new THREE.BoxGeometry(0.24, 0.28, spanStep + 0.2);
-    const vertPostGeo = new THREE.BoxGeometry(0.22, 4.6, 0.22);
-    const diagGeo = new THREE.BoxGeometry(0.18, 6.2, 0.18);
-    const topStrutGeo = new THREE.BoxGeometry(bridgeWidth, 0.22, 0.24);
-    const pierGeo = new THREE.BoxGeometry(8.8, 16, 1.9);
-    disposableGeos.push(deckGeo, sideChordGeo, vertPostGeo, diagGeo, topStrutGeo, pierGeo);
+    const bridgeWidth = 10.8;
+    const deckGeo = new THREE.BoxGeometry(bridgeWidth, 0.78, spanStep + 0.35);
+    const lowerChordGeo = new THREE.BoxGeometry(0.42, 0.34, spanStep + 0.25);
+    const topChordGeo = new THREE.BoxGeometry(0.42, 0.38, spanStep + 0.25);
+    const vertPostGeo = new THREE.BoxGeometry(0.36, 6.5, 0.36);
+    const diagGeo = new THREE.BoxGeometry(0.26, 8.1, 0.26);
+    const topStrutGeo = new THREE.BoxGeometry(bridgeWidth, 0.34, 0.34);
+    const pierGeo = new THREE.BoxGeometry(9.6, 16, 2.1);
+    const abutmentGeo = new THREE.BoxGeometry(12.0, 14.5, 5.2);
+    const wingWallGeo = new THREE.BoxGeometry(0.9, 4.6, 6.4);
+    disposableGeos.push(
+      deckGeo,
+      lowerChordGeo,
+      topChordGeo,
+      vertPostGeo,
+      diagGeo,
+      topStrutGeo,
+      pierGeo,
+      abutmentGeo,
+      wingWallGeo
+    );
 
     for (let s = bStart; s < bEnd; s += spanStep) {
       const midS = Math.min(bEnd, s + spanStep * 0.5);
@@ -873,12 +954,22 @@ export class Environment {
       deck.receiveShadow = true;
       group.add(deck);
 
-      for (const side of [bridgeCenterOx - 5.15, bridgeCenterOx + 5.15]) {
-        const topChord = new THREE.Mesh(sideChordGeo, this.bridgeSteelMat);
+      for (const side of [bridgeCenterOx - 5.05, bridgeCenterOx + 5.05]) {
+        // Thick lower chord anchored flush onto concrete deck edge
+        const lowerChord = new THREE.Mesh(lowerChordGeo, this.bridgeSteelMat);
+        lowerChord.position
+          .copy(f.position)
+          .addScaledVector(f.right, side)
+          .addScaledVector(f.up, -0.28);
+        lowerChord.quaternion.copy(q);
+        group.add(lowerChord);
+
+        // Thick upper chord at y = 6.26 (clears WAP-7 pantograph)
+        const topChord = new THREE.Mesh(topChordGeo, this.bridgeSteelMat);
         topChord.position
           .copy(f.position)
           .addScaledVector(f.right, side)
-          .addScaledVector(f.up, 4.35);
+          .addScaledVector(f.up, 6.26);
         topChord.quaternion.copy(q);
         group.add(topChord);
 
@@ -886,7 +977,7 @@ export class Environment {
         post.position
           .copy(f.position)
           .addScaledVector(f.right, side)
-          .addScaledVector(f.up, 2.05);
+          .addScaledVector(f.up, 2.98);
         post.quaternion.copy(q);
         group.add(post);
 
@@ -894,7 +985,7 @@ export class Environment {
         diag.position
           .copy(f.position)
           .addScaledVector(f.right, side)
-          .addScaledVector(f.up, 2.05);
+          .addScaledVector(f.up, 2.98);
         diag.quaternion.copy(q);
         diag.rotateX(0.68);
         group.add(diag);
@@ -904,12 +995,37 @@ export class Environment {
       topStrut.position
         .copy(f.position)
         .addScaledVector(f.right, bridgeCenterOx)
-        .addScaledVector(f.up, 4.35);
+        .addScaledVector(f.up, 6.26);
       topStrut.quaternion.copy(q);
       group.add(topStrut);
     }
 
-    for (let s = bStart + 18; s <= bEnd - 15; s += 30) {
+    // Solid concrete bridge abutments + wing walls at BOTH ends of the river
+    for (const endS of [bStart - 1.5, bEnd + 1.5]) {
+      const f = this.spline.sampleAt(endS);
+      const yaw = Math.atan2(f.tangent.x, f.tangent.z);
+      const abut = new THREE.Mesh(abutmentGeo, this.bridgeConcreteMat);
+      abut.position.set(
+        f.position.x + f.right.x * bridgeCenterOx,
+        f.position.y - 7.65,
+        f.position.z + f.right.z * bridgeCenterOx
+      );
+      abut.rotation.y = yaw;
+      group.add(abut);
+
+      for (const wSide of [-5.5, 5.5]) {
+        const wing = new THREE.Mesh(wingWallGeo, this.bridgeConcreteMat);
+        wing.position.set(
+          f.position.x + f.right.x * (bridgeCenterOx + wSide),
+          f.position.y - 1.8,
+          f.position.z + f.right.z * (bridgeCenterOx + wSide)
+        );
+        wing.rotation.y = yaw;
+        group.add(wing);
+      }
+    }
+
+    for (let s = bStart + 24; s <= bEnd - 20; s += 30) {
       const f = this.spline.sampleAt(s);
       const pier = new THREE.Mesh(pierGeo, this.bridgeConcreteMat);
       pier.position.set(
@@ -944,34 +1060,66 @@ export class Environment {
     lcGroup.position.copy(f.position);
     lcGroup.quaternion.setFromRotationMatrix(basis);
 
-    const roadGeo = new THREE.BoxGeometry(66, 0.14, 6.4);
-    disposableGeos.push(roadGeo);
+    // Clear perpendicular grey asphalt road with lane markings + crossing apron across BOTH tracks
+    const roadGeo = new THREE.BoxGeometry(64, 0.16, 6.6);
+    const apronGeo = new THREE.BoxGeometry(11.4, 0.15, 6.3);
+    disposableGeos.push(roadGeo, apronGeo);
     const road = new THREE.Mesh(roadGeo, this.roadMat);
-    road.position.set(-2.7, -0.06, 0);
+    road.position.set(-2.7, -0.02, 0);
     road.receiveShadow = true;
-    lcGroup.add(road);
+    const apron = new THREE.Mesh(apronGeo, this.bridgeConcreteMat);
+    apron.position.set(-2.7, 0.02, 0);
+    apron.receiveShadow = true;
+    lcGroup.add(road, apron);
 
-    const postGeo = new THREE.BoxGeometry(0.24, 1.4, 0.24);
-    const boomGeo = new THREE.BoxGeometry(0.12, 5.2, 0.12);
-    disposableGeos.push(postGeo, boomGeo);
+    const postGeo = new THREE.BoxGeometry(0.26, 2.5, 0.26);
+    // Align U axis along boom length before rotating upright so yellow-black diagonal stripes run cleanly
+    const boomGeo = new THREE.BoxGeometry(5.8, 0.18, 0.14);
+    boomGeo.rotateZ(Math.PI / 2);
+    const counterGeo = new THREE.BoxGeometry(0.32, 0.55, 0.24);
+    const lampLensGeo = new THREE.SphereGeometry(0.16, 10, 8);
+    disposableGeos.push(postGeo, boomGeo, counterGeo, lampLensGeo);
 
-    const makeBarrier = (bx: number, bz: number): THREE.Group => {
+    const beaconMat = new THREE.MeshBasicMaterial({ color: 0x3b1111 });
+    const beaconHaloMat = new THREE.SpriteMaterial({
+      map: this.glowTex,
+      color: 0xff2b20,
+      transparent: true,
+      opacity: 0,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    disposableMats.push(beaconMat, beaconHaloMat);
+
+    const makeBarrier = (
+      bx: number,
+      bz: number,
+    ): { pivot: THREE.Group; beacon: THREE.Mesh; halo: THREE.Sprite } => {
       const post = new THREE.Mesh(postGeo, this.darkMetalMat);
-      post.position.set(bx, 0.55, bz);
+      post.position.set(bx, 1.18, bz);
       lcGroup.add(post);
 
+      const beacon = new THREE.Mesh(lampLensGeo, beaconMat);
+      beacon.position.set(bx, 2.52, bz);
+      const halo = new THREE.Sprite(beaconHaloMat);
+      halo.position.set(bx, 2.52, bz);
+      halo.scale.set(1.9, 1.9, 1);
+      lcGroup.add(beacon, halo);
+
       const pivot = new THREE.Group();
-      pivot.position.set(bx, 1.15, bz);
+      pivot.position.set(bx, 1.18, bz);
       const boom = new THREE.Mesh(boomGeo, this.barrierYellowMat);
-      boom.position.set(0, 2.55, 0);
-      pivot.add(boom);
+      boom.position.set(0, 2.85, 0);
+      const counter = new THREE.Mesh(counterGeo, this.darkMetalMat);
+      counter.position.set(0, -0.42, 0);
+      pivot.add(boom, counter);
       pivot.rotation.x = 0.12;
       lcGroup.add(pivot);
-      return pivot;
+      return { pivot, beacon, halo };
     };
 
-    const rightBoom = makeBarrier(-8.8, -3.4);
-    const leftBoom = makeBarrier(3.4, 3.4);
+    const rightGate = makeBarrier(-8.7, -3.55);
+    const leftGate = makeBarrier(3.3, 3.55);
 
     // Gatekeeper cabin
     const cabinGeo = new THREE.BoxGeometry(2.8, 2.6, 2.8);
@@ -980,60 +1128,140 @@ export class Environment {
     disposableGeos.push(cabinGeo, roofGeo);
 
     const cabin = new THREE.Mesh(cabinGeo, this.houseWallMat);
-    cabin.position.set(7.2, 1.0, -5.8);
+    cabin.position.set(7.4, 1.0, -5.9);
     cabin.castShadow = true;
     const roof = new THREE.Mesh(roofGeo, this.houseRoofMat);
-    roof.position.set(7.2, 2.75, -5.8);
+    roof.position.set(7.4, 2.75, -5.9);
     lcGroup.add(cabin, roof);
 
-    // Waiting Indian Vehicles behind the Phatak barriers!
-    const autoYellowMat = new THREE.MeshStandardMaterial({ color: 0xfacc15, roughness: 0.45 });
-    const autoGreenMat = new THREE.MeshStandardMaterial({ color: 0x15803d, roughness: 0.5 });
-    const truckCabMat = new THREE.MeshStandardMaterial({ color: 0xea580c, roughness: 0.45 });
-    const truckBedMat = new THREE.MeshStandardMaterial({ color: 0x92400e, roughness: 0.75 });
-    const carMat = new THREE.MeshStandardMaterial({ color: 0xe2e8f0, roughness: 0.35 });
-    disposableMats.push(autoYellowMat, autoGreenMat, truckCabMat, truckBedMat, carMat);
+    // Detailed Low-Poly Waiting Vehicles Behind the Phatak Gates
+    const autoYellowMat = new THREE.MeshStandardMaterial({ color: 0xfacc15, roughness: 0.38 });
+    const autoGreenMat = new THREE.MeshStandardMaterial({ color: 0x15803d, roughness: 0.45 });
+    const truckCabMat = new THREE.MeshStandardMaterial({ color: 0xea580c, roughness: 0.4 });
+    const truckBedMat = new THREE.MeshStandardMaterial({ color: 0x7c2d12, roughness: 0.72 });
+    const carMat = new THREE.MeshStandardMaterial({ color: 0xe2e8f0, roughness: 0.3 });
+    const tireMat = new THREE.MeshStandardMaterial({ color: 0x181a1d, roughness: 0.9 });
+    const vehGlassMat = new THREE.MeshStandardMaterial({ color: 0x0f1d2c, roughness: 0.1, metalness: 0.85 });
+    const vehLightMat = new THREE.MeshBasicMaterial({ color: 0xfff3b0 });
+    disposableMats.push(
+      autoYellowMat,
+      autoGreenMat,
+      truckCabMat,
+      truckBedMat,
+      carMat,
+      tireMat,
+      vehGlassMat,
+      vehLightMat
+    );
 
-    const autoBodyGeo = new THREE.BoxGeometry(1.9, 0.85, 1.25);
-    const autoTopGeo = new THREE.BoxGeometry(1.65, 0.75, 1.2);
-    const truckCabGeo = new THREE.BoxGeometry(2.1, 2.1, 2.2);
-    const truckCargoGeo = new THREE.BoxGeometry(4.4, 2.3, 2.3);
-    const carBodyGeo = new THREE.BoxGeometry(3.8, 0.78, 1.75);
-    const carCabinGeo = new THREE.BoxGeometry(2.1, 0.65, 1.6);
-    disposableGeos.push(autoBodyGeo, autoTopGeo, truckCabGeo, truckCargoGeo, carBodyGeo, carCabinGeo);
+    const wheelGeo = new THREE.CylinderGeometry(0.28, 0.28, 0.18, 10);
+    wheelGeo.rotateX(Math.PI / 2);
+    const truckWheelGeo = new THREE.CylinderGeometry(0.46, 0.46, 0.28, 10);
+    truckWheelGeo.rotateX(Math.PI / 2);
+    const autoTubGeo = new THREE.BoxGeometry(2.15, 0.74, 1.32);
+    const autoCanopyGeo = new THREE.BoxGeometry(1.75, 0.78, 1.28);
+    const autoWindshieldGeo = new THREE.BoxGeometry(0.1, 0.56, 1.12);
+    const autoLampGeo = new THREE.BoxGeometry(0.08, 0.16, 0.2);
 
-    // Auto-Rickshaw waiting on +X side facing tracks
+    const truckCabGeo = new THREE.BoxGeometry(2.0, 2.05, 2.25);
+    const truckCargoGeo = new THREE.BoxGeometry(4.6, 2.35, 2.36);
+    const truckWindshieldGeo = new THREE.BoxGeometry(0.1, 0.72, 1.95);
+
+    const carBodyGeo = new THREE.BoxGeometry(4.1, 0.74, 1.78);
+    const carCabinGeo = new THREE.BoxGeometry(2.15, 0.68, 1.6);
+    const carWindshieldGeo = new THREE.BoxGeometry(2.24, 0.52, 1.54);
+
+    disposableGeos.push(
+      wheelGeo,
+      truckWheelGeo,
+      autoTubGeo,
+      autoCanopyGeo,
+      autoWindshieldGeo,
+      autoLampGeo,
+      truckCabGeo,
+      truckCargoGeo,
+      truckWindshieldGeo,
+      carBodyGeo,
+      carCabinGeo,
+      carWindshieldGeo
+    );
+
+    // 1. Iconic Indian Yellow-Green Auto-Rickshaw (+X side facing -X toward tracks)
     const auto = new THREE.Group();
-    const aBase = new THREE.Mesh(autoBodyGeo, autoGreenMat);
-    aBase.position.y = 0.55;
-    const aTop = new THREE.Mesh(autoTopGeo, autoYellowMat);
-    aTop.position.set(0.1, 1.32, 0);
-    auto.add(aBase, aTop);
-    auto.position.set(6.4, 0, 1.4);
+    const aBase = new THREE.Mesh(autoTubGeo, autoGreenMat);
+    aBase.position.y = 0.62;
+    const aTop = new THREE.Mesh(autoCanopyGeo, autoYellowMat);
+    aTop.position.set(0.16, 1.35, 0);
+    const aWs = new THREE.Mesh(autoWindshieldGeo, vehGlassMat);
+    aWs.position.set(-0.76, 1.3, 0);
+    aWs.rotation.z = -0.25;
+    const aLamp = new THREE.Mesh(autoLampGeo, vehLightMat);
+    aLamp.position.set(-1.08, 0.72, 0);
+    const awFront = new THREE.Mesh(wheelGeo, tireMat);
+    awFront.position.set(-0.82, 0.28, 0);
+    const awRL = new THREE.Mesh(wheelGeo, tireMat);
+    awRL.position.set(0.74, 0.28, -0.62);
+    const awRR = new THREE.Mesh(wheelGeo, tireMat);
+    awRR.position.set(0.74, 0.28, 0.62);
+    auto.add(aBase, aTop, aWs, aLamp, awFront, awRL, awRR);
+    auto.position.set(6.2, 0.05, 1.55);
     lcGroup.add(auto);
 
-    // Indian Cargo Truck waiting behind Auto-Rickshaw
+    // 2. Indian Cargo Truck behind Auto-Rickshaw (+X side facing -X)
     const truck = new THREE.Group();
     const tCab = new THREE.Mesh(truckCabGeo, truckCabMat);
-    tCab.position.set(-1.1, 1.15, 0);
+    tCab.position.set(-1.25, 1.32, 0);
+    const tWs = new THREE.Mesh(truckWindshieldGeo, vehGlassMat);
+    tWs.position.set(-2.26, 1.65, 0);
     const tCargo = new THREE.Mesh(truckCargoGeo, truckBedMat);
-    tCargo.position.set(2.2, 1.28, 0);
-    truck.add(tCab, tCargo);
-    truck.position.set(12.2, 0, 1.5);
+    tCargo.position.set(2.15, 1.48, 0);
+    for (const wx of [-1.4, 1.1, 3.2]) {
+      for (const wz of [-1.05, 1.05]) {
+        const tw = new THREE.Mesh(truckWheelGeo, tireMat);
+        tw.position.set(wx, 0.46, wz);
+        truck.add(tw);
+      }
+    }
+    const tLampL = new THREE.Mesh(autoLampGeo, vehLightMat);
+    tLampL.position.set(-2.26, 0.78, -0.78);
+    const tLampR = tLampL.clone();
+    tLampR.position.z = 0.78;
+    truck.add(tCab, tWs, tCargo, tLampL, tLampR);
+    truck.position.set(12.2, 0.05, 1.6);
     lcGroup.add(truck);
 
-    // Sedan Car waiting on -X side facing tracks
+    // 3. Sedan Car waiting on -X side facing +X toward tracks
     const car = new THREE.Group();
     const cBody = new THREE.Mesh(carBodyGeo, carMat);
-    cBody.position.y = 0.52;
+    cBody.position.y = 0.62;
     const cCab = new THREE.Mesh(carCabinGeo, carMat);
-    cCab.position.set(-0.2, 1.18, 0);
-    car.add(cBody, cCab);
-    car.position.set(-12.6, 0, -1.5);
+    cCab.position.set(-0.22, 1.24, 0);
+    const cWs = new THREE.Mesh(carWindshieldGeo, vehGlassMat);
+    cWs.position.set(-0.22, 1.24, 0);
+    for (const cx of [-1.28, 1.28]) {
+      for (const cz of [-0.84, 0.84]) {
+        const cw = new THREE.Mesh(wheelGeo, tireMat);
+        cw.position.set(cx, 0.28, cz);
+        car.add(cw);
+      }
+    }
+    car.add(cBody, cCab, cWs);
+    car.position.set(-12.4, 0.05, -1.55);
     lcGroup.add(car);
 
     group.add(lcGroup);
-    crossings.push({ crossS, rightBoom, leftBoom, angle: 0.12 });
+    crossings.push({
+      crossS,
+      rightBoom: rightGate.pivot,
+      leftBoom: leftGate.pivot,
+      beaconLeft: leftGate.beacon,
+      beaconRight: rightGate.beacon,
+      beaconMat,
+      beaconHaloLeft: leftGate.halo,
+      beaconHaloRight: rightGate.halo,
+      beaconHaloMat,
+      angle: 0.12,
+    });
   }
 
   private createSignalAt(
@@ -1264,16 +1492,18 @@ export class Environment {
       }
     }
 
-    // 5. Curve Speed Limit Caution Boards placed before restricted curves
-    const checkStep = 65;
-    for (let s = sStart + 30; s < sEnd; s += checkStep) {
-      const fAhead = this.spline.sampleAt(s + 90);
-      const fHere = this.spline.sampleAt(s);
-      const limAhead = curvatureToSpeedLimitKmh(Math.abs(fAhead.curvature));
-      const limHere = curvatureToSpeedLimitKmh(Math.abs(fHere.curvature));
+    // 5. Curve Speed Limit Caution Boards placed cleanly at 350m zone transitions
+    const firstZoneStart = Math.ceil((sStart + 5) / ZONE_LEN_M) * ZONE_LEN_M;
+    for (let zStart = firstZoneStart; zStart < sEnd + 110; zStart += ZONE_LEN_M) {
+      const signS = zStart - 95;
+      if (signS < sStart || signS >= sEnd) continue;
 
-      if (limAhead < 115 && limHere >= 115) {
-        const tex = createSpeedBoardTexture(limAhead);
+      const limZone = this.spline.getZoneSpeedLimitKmh(zStart + 5);
+      const limPrev = this.spline.getZoneSpeedLimitKmh(Math.max(0, zStart - 5));
+
+      if (limZone < limPrev && limZone < 130) {
+        const fHere = this.spline.sampleAt(signS);
+        const tex = createSpeedBoardTexture(limZone);
         const boardMat = new THREE.MeshStandardMaterial({ map: tex, roughness: 0.55 });
         const postGeo = new THREE.CylinderGeometry(0.04, 0.04, 2.2, 6);
         const boardGeo = new THREE.BoxGeometry(0.9, 0.9, 0.08);
@@ -1382,13 +1612,20 @@ export class Environment {
   }
 
   private updateCrossings(trainS: number, dt: number): void {
+    const blinkOn = Math.sin(performance.now() * 0.011) > 0;
     for (const chunk of this.chunks.values()) {
       for (const cr of chunk.crossings) {
-        const shouldClose = trainS > cr.crossS - 270 && trainS < cr.crossS + 175;
+        const shouldClose = trainS > cr.crossS - 290 && trainS < cr.crossS + 175;
         const targetAngle = shouldClose ? Math.PI * 0.48 : 0.12;
         cr.angle += (targetAngle - cr.angle) * Math.min(1, dt * 3.8);
         cr.rightBoom.rotation.x = cr.angle;
         cr.leftBoom.rotation.x = -cr.angle;
+
+        const beaconLit = shouldClose && blinkOn;
+        cr.beaconMat.color.setHex(beaconLit ? 0xff3b30 : 0x451212);
+        cr.beaconHaloMat.opacity = beaconLit ? 0.9 : 0;
+        cr.beaconHaloLeft.visible = beaconLit;
+        cr.beaconHaloRight.visible = beaconLit;
       }
     }
   }

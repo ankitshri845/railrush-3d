@@ -1,11 +1,10 @@
 import {
-  curvatureToSpeedLimitKmh,
   MAX_ROUTE_SPEED_KMH,
   StationDef,
   TrackSpline,
 } from '../world/TrackSpline';
 
-export type RunOutcome = 'running' | 'boarding' | 'stopped_success' | 'derailed';
+export type RunOutcome = 'running' | 'boarding' | 'stopped_success' | 'derailing' | 'derailed';
 
 export interface TrainTelemetry {
   s: number;
@@ -27,7 +26,15 @@ export interface TrainTelemetry {
   isCurveOverspeed: boolean;
   emitSparks: boolean;
   railJointTriggered: boolean;
+  sleeperThudTriggered: boolean;
   justDerailed: boolean;
+  derailStage: 0 | 1 | 2 | 3 | 4;
+  wheelClimbProgress: number;
+  derailStageTime: number;
+  derailLateralOffset: number;
+  derailBallastDropY: number;
+  derailYawRad: number;
+  derailRollRad: number;
   derailLateralSign: number;
   derailReason: string;
   stationName: string;
@@ -70,7 +77,7 @@ const GRAVITY = 9.81;
  * - 8-notch throttle with governor lag (faster 3-phase electric acceleration for WAP-7)
  * - Distributed service & emergency air brakes (+35% stopping distance in Monsoon Rain)
  * - Wet-rail wheel slip at low speed + high throttle
- * - Curve speed limit lookahead, centrifugal roll, and severe overspeed derailment
+ * - Steady 350m curve speed limit zones + 4-stage progressive derailment physics
  * - 4-second station boarding sequence, level crossing horn bonus, and live score/star ratings
  */
 export class TrainPhysics {
@@ -98,6 +105,7 @@ export class TrainPhysics {
   private pitchRad = 0;
   private pitchVel = 0;
   private lastJointIndex = 0;
+  private lastThudDist = 0;
 
   private activeStationIndex = 0;
   private stationCleared = false;
@@ -109,8 +117,15 @@ export class TrainPhysics {
   public stopAccuracyPct = 0;
   public stopStars = 0;
 
-  // Derailment & safety recovery state
-  private derailTimer = 0;
+  // 4-Stage progressive derailment state
+  private derailTimer = 0; // Stage 1 wheel climb progress timer (0..1.2s)
+  private derailStage: 0 | 1 | 2 | 3 | 4 = 0;
+  private derailStageTime = 0; // Elapsed seconds since Stage 2 ballast drop onset
+  private derailStoppedTimer = 0; // Extra hold after reaching 0 km/h before modal fade-in
+  private derailLateralOffset = 0;
+  private derailBallastDropY = 0;
+  private derailYawRad = 0;
+  private derailRollRad = 0;
   private derailSpeedSnapshotMs = 0;
   private derailLateralSign = 1;
   private derailReason = '';
@@ -155,6 +170,7 @@ export class TrainPhysics {
     this.pitchRad = 0;
     this.pitchVel = 0;
     this.lastJointIndex = Math.floor(START_S / 13);
+    this.lastThudDist = 0;
     this.activeStationIndex = 0;
     this.stationCleared = false;
     this.stationsStoppedCount = 0;
@@ -164,6 +180,13 @@ export class TrainPhysics {
     this.stopAccuracyPct = 0;
     this.stopStars = 0;
     this.derailTimer = 0;
+    this.derailStage = 0;
+    this.derailStageTime = 0;
+    this.derailStoppedTimer = 0;
+    this.derailLateralOffset = 0;
+    this.derailBallastDropY = 0;
+    this.derailYawRad = 0;
+    this.derailRollRad = 0;
     this.derailSpeedSnapshotMs = 0;
     this.derailLateralSign = 1;
     this.derailReason = '';
@@ -201,6 +224,13 @@ export class TrainPhysics {
     this.pitchRad = 0;
     this.pitchVel = 0;
     this.derailTimer = 0;
+    this.derailStage = 0;
+    this.derailStageTime = 0;
+    this.derailStoppedTimer = 0;
+    this.derailLateralOffset = 0;
+    this.derailBallastDropY = 0;
+    this.derailYawRad = 0;
+    this.derailRollRad = 0;
     this.derailReason = '';
     this.outcome = 'running';
     this.pushToast('RERAILED SAFELY ON TRACK');
@@ -227,7 +257,9 @@ export class TrainPhysics {
   }
 
   public setThrottle(notch: number): void {
-    if (this.outcome === 'derailed' || this.outcome === 'boarding') return;
+    if (this.outcome === 'derailed' || this.outcome === 'derailing' || this.outcome === 'boarding') {
+      return;
+    }
     const clamped = Math.max(0, Math.min(8, Math.round(notch)));
     this.throttleNotch = clamped;
     if (clamped > 0 && this.outcome === 'stopped_success') {
@@ -243,7 +275,7 @@ export class TrainPhysics {
   }
 
   public toggleEmergencyBrake(): void {
-    if (this.outcome === 'derailed') return;
+    if (this.outcome === 'derailed' || this.outcome === 'derailing') return;
     this.emergencyBrakeActive = !this.emergencyBrakeActive;
     if (this.emergencyBrakeActive) {
       this.throttleNotch = 0;
@@ -266,6 +298,120 @@ export class TrainPhysics {
     this.simTime += dt;
     this.spline.ensureWindow(this.s);
 
+    if (this.outcome === 'derailing') {
+      this.derailStageTime += dt;
+      const inStage3 = this.derailStageTime > 1.4;
+      this.derailStage = inStage3 ? 3 : 2;
+
+      // Stage 2: Heavy ballast drag (~7.2 m/s^2); Stage 3: Soft earth shoulder plowing (~10.8 m/s^2)
+      const dragDecel = inStage3
+        ? 10.6 + this.speedMs * 0.14
+        : 7.2 + this.speedMs * 0.12;
+      this.speedMs = Math.max(0, this.speedMs - dragDecel * dt);
+      this.s += this.speedMs * dt;
+      this.lastThudDist += this.speedMs * dt;
+
+      let sleeperThudTriggered = false;
+      if (this.lastThudDist >= 1.15 && this.speedMs > 1.2) {
+        this.lastThudDist %= 1.15;
+        sleeperThudTriggered = true;
+      }
+
+      if (!inStage3) {
+        const t2 = Math.min(1, this.derailStageTime / 1.4);
+        const dropFrac = Math.min(1, this.derailStageTime / 0.28);
+        this.derailBallastDropY = -0.16 * dropFrac;
+        this.derailLateralOffset = this.derailLateralSign * (1.75 * t2 * t2);
+        this.derailYawRad = this.derailLateralSign * (0.14 * t2);
+        this.derailRollRad = this.derailLateralSign * 0.314; // Holds ~18 deg tilt as front bogie drags ballast
+      } else {
+        const t3 = Math.min(1, (this.derailStageTime - 1.4) / 2.25);
+        const eased3 = 1 - Math.pow(1 - t3, 2.2);
+        this.derailBallastDropY = -0.16 - 0.34 * eased3;
+        this.derailLateralOffset = this.derailLateralSign * (1.75 + 2.55 * eased3);
+        this.derailYawRad = this.derailLateralSign * (0.14 + 0.18 * eased3);
+        // Slow, heavy side tip-over: 18 deg -> 65 deg (0.314 -> 1.134 rad)
+        this.derailRollRad = this.derailLateralSign * (0.314 + 0.82 * eased3);
+      }
+
+      // Tie thud vibration during Stage 2 ballast drag (zero toy air bounce!)
+      this.bounceY =
+        !inStage3 && this.speedMs > 0.6
+          ? Math.sin(this.s * 9.5) * 0.048 * Math.min(1, this.speedMs / 18)
+          : 0;
+      this.swayX =
+        this.speedMs > 0.6
+          ? Math.sin(this.simTime * 36) * 0.025 * Math.min(1, this.speedMs / 15)
+          : 0;
+
+      // Stage 4: Wait until dead stop + 1.0s extra wreck-inspection hold before showing modal
+      if (this.speedMs <= 0.12 && this.derailStageTime >= 3.65) {
+        this.speedMs = 0;
+        this.derailStoppedTimer += dt;
+        if (this.derailStoppedTimer >= 1.0) {
+          this.derailStage = 4;
+          this.outcome = 'derailed';
+        }
+      } else {
+        this.derailStoppedTimer = 0;
+      }
+
+      const f = this.spline.sampleAt(this.s);
+      return {
+        s: this.s,
+        speedMs: this.speedMs,
+        wheelSpinMs: this.speedMs,
+        speedKmh: this.speedMs * 3.6,
+        throttleNotch: 0,
+        engineLoad: 0,
+        serviceBrakeHeld: false,
+        emergencyBrakeActive: this.emergencyBrakeActive,
+        brakePressure: 1,
+        isWetRail: this.isWetRail,
+        isWheelSlip: false,
+        slopePercent: f.slope * 100,
+        curvature: f.curvature,
+        curveLimitKmh: this.spline.getZoneSpeedLimitKmh(this.s),
+        aheadCurveLimitKmh: MAX_ROUTE_SPEED_KMH,
+        aheadCurveDistanceM: 0,
+        isCurveOverspeed: true,
+        emitSparks: this.speedMs > 1.8,
+        railJointTriggered: false,
+        sleeperThudTriggered,
+        justDerailed: false,
+        derailStage: this.derailStage,
+        wheelClimbProgress: 1,
+        derailStageTime: this.derailStageTime,
+        derailLateralOffset: this.derailLateralOffset,
+        derailBallastDropY: this.derailBallastDropY,
+        derailYawRad: this.derailYawRad,
+        derailRollRad: this.derailRollRad,
+        derailLateralSign: this.derailLateralSign,
+        derailReason: this.derailReason,
+        stationName: TrackSpline.getStationByIndex(this.activeStationIndex).english,
+        stationHindi: TrackSpline.getStationByIndex(this.activeStationIndex).hindi,
+        stationIndex: this.activeStationIndex,
+        stationCleared: this.stationCleared,
+        stationsStoppedCount: this.stationsStoppedCount,
+        distanceToStationM: TrackSpline.getStationByIndex(this.activeStationIndex).s - this.s,
+        distanceToCrossingM: TrackSpline.getNextLevelCrossing(this.s) - this.s,
+        inStopZone: false,
+        boardingProgress: 0,
+        justFinishedBoarding: false,
+        rollRad: this.derailRollRad,
+        bounceY: this.bounceY,
+        swayX: this.swayX,
+        pitchRad: !inStage3 ? 0.015 : 0.03,
+        outcome: this.outcome,
+        stopAccuracyPct: this.stopAccuracyPct,
+        stopStars: this.stopStars,
+        score: this.score,
+        overallStars: this.computeOverallStars(),
+        toastText: this.toastText,
+        toastId: this.toastId,
+      };
+    }
+
     if (this.outcome === 'derailed') {
       const f = this.spline.sampleAt(this.s);
       return {
@@ -282,13 +428,21 @@ export class TrainPhysics {
         isWheelSlip: false,
         slopePercent: f.slope * 100,
         curvature: f.curvature,
-        curveLimitKmh: curvatureToSpeedLimitKmh(Math.abs(f.curvature)),
+        curveLimitKmh: this.spline.getZoneSpeedLimitKmh(this.s),
         aheadCurveLimitKmh: MAX_ROUTE_SPEED_KMH,
         aheadCurveDistanceM: 0,
         isCurveOverspeed: true,
         emitSparks: false,
         railJointTriggered: false,
+        sleeperThudTriggered: false,
         justDerailed: false,
+        derailStage: 4,
+        wheelClimbProgress: 1,
+        derailStageTime: this.derailStageTime,
+        derailLateralOffset: this.derailLateralOffset,
+        derailBallastDropY: this.derailBallastDropY,
+        derailYawRad: this.derailYawRad,
+        derailRollRad: this.derailRollRad,
         derailLateralSign: this.derailLateralSign,
         derailReason: this.derailReason,
         stationName: TrackSpline.getStationByIndex(this.activeStationIndex).english,
@@ -301,10 +455,10 @@ export class TrainPhysics {
         inStopZone: false,
         boardingProgress: 0,
         justFinishedBoarding: false,
-        rollRad: this.rollRad,
-        bounceY: this.bounceY,
-        swayX: this.swayX,
-        pitchRad: this.pitchRad,
+        rollRad: this.derailRollRad,
+        bounceY: 0,
+        swayX: 0,
+        pitchRad: 0.03,
         outcome: 'derailed',
         stopAccuracyPct: this.stopAccuracyPct,
         stopStars: this.stopStars,
@@ -396,39 +550,72 @@ export class TrainPhysics {
     const updatedFrame = this.spline.sampleAt(this.s);
     const speedKmh = this.speedMs * 3.6;
 
-    // 3. Curve speed limit, ahead warning & derailment check
+    // 3. Steady 350m Zone Curve Speed Limit, 300m Lookahead & Stage 1 Wheel-Climb Warning
     const absKappa = Math.abs(updatedFrame.curvature);
-    const curveLimitKmh = curvatureToSpeedLimitKmh(absKappa);
-    const isCurveOverspeed = absKappa > 0.0014 && speedKmh > curveLimitKmh + 1.5;
+    const curveLimitKmh = this.spline.getZoneSpeedLimitKmh(this.s);
+    const isCurveOverspeed = curveLimitKmh < MAX_ROUTE_SPEED_KMH && speedKmh > curveLimitKmh + 1.5;
 
-    if (!isCurveOverspeed && absKappa < 0.0012 && this.s - this.safeRestoreS > 140) {
+    if (!isCurveOverspeed && curveLimitKmh >= MAX_ROUTE_SPEED_KMH && this.s - this.safeRestoreS > 140) {
       this.safeRestoreS = Math.max(START_S, this.s - 60);
     }
 
-    const aheadCurve = this.spline.getAheadCurveInfo(this.s, 260);
+    const aheadCurve = this.spline.getAheadCurveInfo(this.s, 300);
 
     let justDerailed = false;
-    if (absKappa > 0.0014 && speedKmh > curveLimitKmh + 22) {
-      const severity = speedKmh > curveLimitKmh + 34 ? 2.4 : 1.0;
-      this.derailTimer += dt * severity;
-      if (this.derailTimer >= 0.58) {
-        this.outcome = 'derailed';
+    const severeOverspeed =
+      curveLimitKmh < MAX_ROUTE_SPEED_KMH &&
+      absKappa > 0.0018 &&
+      speedKmh > curveLimitKmh + 18;
+
+    if (severeOverspeed && !(this.emergencyBrakeActive && speedKmh < curveLimitKmh + 25)) {
+      const climbRate = speedKmh > curveLimitKmh + 32 ? 1.25 : 1.0;
+      this.derailTimer += dt * climbRate;
+      this.derailStage = 1;
+      this.derailLateralSign = updatedFrame.curvature >= 0 ? -1 : 1;
+
+      if (this.derailTimer >= 1.2) {
+        // Stage 2 onset: front bogie drops onto ballast
+        this.outcome = 'derailing';
+        this.derailStage = 2;
+        this.derailStageTime = 0;
+        this.derailStoppedTimer = 0;
+        this.lastThudDist = 0;
+        this.derailRollRad = this.derailLateralSign * 0.314;
+        this.derailLateralOffset = 0;
+        this.derailBallastDropY = 0;
+        this.derailYawRad = 0;
         justDerailed = true;
         this.derailSpeedSnapshotMs = this.speedMs;
-        this.derailLateralSign = updatedFrame.curvature >= 0 ? -1 : 1;
         this.derailReason = `Derailed at ${Math.round(speedKmh)} km/h in ${curveLimitKmh} km/h curve!`;
         this.throttleNotch = 0;
         this.score = Math.max(0, this.score - 200);
         this.penaltyCount++;
       }
     } else {
-      this.derailTimer = Math.max(0, this.derailTimer - dt * 1.4);
+      // Hitting E-Brake or slowing recovers safely during Stage 1!
+      const recoverRate = this.emergencyBrakeActive ? 2.4 : 1.5;
+      this.derailTimer = Math.max(0, this.derailTimer - dt * recoverRate);
+      if (this.derailTimer <= 0.01) {
+        this.derailStage = 0;
+        this.derailTimer = 0;
+      }
     }
 
-    // 4. Centrifugal Curve Roll & Rail-Joint Suspension
+    const wheelClimbProgress = Math.min(1, this.derailTimer / 1.2);
+
+    // 4. Centrifugal Curve Roll, Smooth Stage 1 Wheel-Climb Ramp (base -> 18 deg) & Suspension
     const lateralAccel = this.speedMs * this.speedMs * updatedFrame.curvature;
-    const targetRoll = Math.max(-0.085, Math.min(0.085, -lateralAccel * 0.032));
-    this.rollVel += ((targetRoll - this.rollRad) * 28 - this.rollVel * 7.5) * dt;
+    const baseRoll = Math.max(-0.085, Math.min(0.085, -lateralAccel * 0.032));
+    const smoothClimb =
+      wheelClimbProgress * wheelClimbProgress * (3 - 2 * wheelClimbProgress);
+    const climbTarget = this.derailLateralSign * 0.314;
+    const targetRoll =
+      this.derailStage === 1
+        ? baseRoll + (climbTarget - baseRoll) * smoothClimb
+        : baseRoll;
+    const rollStiffness = this.derailStage === 1 ? 16 : 28;
+    const rollDamping = this.derailStage === 1 ? 8.2 : 7.5;
+    this.rollVel += ((targetRoll - this.rollRad) * rollStiffness - this.rollVel * rollDamping) * dt;
     this.rollRad += this.rollVel * dt;
 
     let railJointTriggered = false;
@@ -446,6 +633,13 @@ export class TrainPhysics {
     if (this.speedMs > 2) {
       const rumble = Math.sin(this.s * 1.9) * 0.025 * Math.min(1, this.speedMs / 25);
       this.bounceVel += rumble * dt * 14;
+    }
+
+    if (this.derailStage === 1) {
+      // Heavy progressive flange-climb shudder applied smoothly through spring velocities
+      const shudderAmp = 0.28 + 0.72 * smoothClimb;
+      this.swayVel += Math.sin(this.simTime * 34) * 0.85 * shudderAmp * dt;
+      this.bounceVel += Math.cos(this.simTime * 29) * 0.42 * shudderAmp * dt;
     }
 
     this.bounceVel += (-this.bounceY * 62 - this.bounceVel * 9.2) * dt;
@@ -547,6 +741,7 @@ export class TrainPhysics {
           : 0;
 
     const emitSparks =
+      this.derailStage === 1 ||
       (this.emergencyBrakeActive && speedKmh > 3) ||
       (isCurveOverspeed && speedKmh > 12) ||
       isWheelSlip;
@@ -571,7 +766,15 @@ export class TrainPhysics {
       isCurveOverspeed,
       emitSparks,
       railJointTriggered,
+      sleeperThudTriggered: false,
       justDerailed,
+      derailStage: this.derailStage,
+      wheelClimbProgress,
+      derailStageTime: this.derailStageTime,
+      derailLateralOffset: 0,
+      derailBallastDropY: 0,
+      derailYawRad: 0,
+      derailRollRad: this.rollRad,
       derailLateralSign: this.derailLateralSign,
       derailReason: this.derailReason,
       stationName: station.english,
@@ -599,7 +802,7 @@ export class TrainPhysics {
   }
 
   private computeOverallStars(): number {
-    if (this.outcome === 'derailed') return 1;
+    if (this.outcome === 'derailed' || this.outcome === 'derailing') return 1;
     const base = 3 - Math.min(2, Math.floor(this.penaltyCount / 2));
     return Math.max(1, Math.min(3, base));
   }

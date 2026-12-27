@@ -8,6 +8,7 @@ export interface HUDCallbacks {
   onEmergencyBrakeToggle: () => void;
   onHornHold: (held: boolean) => void;
   onToggleCamera: () => void;
+  onFocusVehicle: (index: number) => void;
   onCycleWeather: () => WeatherMode;
   onToggleMute: () => boolean;
   onToggleFullscreen: () => void;
@@ -65,6 +66,8 @@ export class HUD {
   private readonly bannerSubtitle: HTMLElement;
   private readonly continueBtn: HTMLButtonElement;
   private readonly resetTrackBtn: HTMLButtonElement;
+  private readonly focusBar: HTMLElement;
+  private readonly focusBtns: HTMLButtonElement[] = [];
 
   private activeNotch = 0;
   private lastToastId = 0;
@@ -178,6 +181,17 @@ export class HUD {
           </button>
         </div>
 
+        <!-- Bottom-Center Vehicle Focus Selector -->
+        <div id="hud-focus-bar" class="focus-bar" role="tablist" aria-label="Focus Vehicle">
+          <button class="focus-pill active" data-focus="0" type="button">LOCO</button>
+          <button class="focus-pill" data-focus="1" type="button">C1</button>
+          <button class="focus-pill" data-focus="2" type="button">C2</button>
+          <button class="focus-pill" data-focus="3" type="button">C3</button>
+          <button class="focus-pill" data-focus="4" type="button">C4</button>
+          <button class="focus-pill" data-focus="5" type="button">C5</button>
+          <button class="focus-pill" data-focus="6" type="button">C6</button>
+        </div>
+
         <!-- Station Stop / Derailment Modal -->
         <div id="hud-banner" class="banner-overlay hidden">
           <div class="banner-card" id="banner-card">
@@ -244,6 +258,20 @@ export class HUD {
     this.continueBtn = container.querySelector('#btn-continue') as HTMLButtonElement;
     this.resetTrackBtn = container.querySelector('#btn-reset-track') as HTMLButtonElement;
     const restartBtn = container.querySelector('#btn-restart') as HTMLButtonElement;
+
+    this.focusBar = container.querySelector('#hud-focus-bar')!;
+    this.focusBar.addEventListener('pointerdown', (e) => e.stopPropagation());
+    this.focusBar.addEventListener('touchstart', (e) => e.stopPropagation(), { passive: true });
+    this.focusBar.querySelectorAll<HTMLButtonElement>('.focus-pill').forEach((btn) => {
+      this.focusBtns.push(btn);
+      const idx = Number(btn.dataset.focus ?? '0');
+      btn.addEventListener('pointerdown', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        this.setFocusIndex(idx);
+        callbacks.onFocusVehicle(idx);
+      });
+    });
 
     const updateThrottleFromPointer = (clientY: number) => {
       const rect = this.throttleTrack.getBoundingClientRect();
@@ -393,6 +421,13 @@ export class HUD {
     }
   }
 
+  public setFocusIndex(index: number): void {
+    const clamped = Math.max(0, Math.min(6, Math.round(index)));
+    for (let i = 0; i < this.focusBtns.length; i++) {
+      this.focusBtns[i].classList.toggle('active', i === clamped);
+    }
+  }
+
   public setWeatherLabel(mode: WeatherMode): void {
     const el = this.weatherBtn.querySelector('#weather-label');
     if (el) {
@@ -449,27 +484,42 @@ export class HUD {
         t.distanceToStationM < 320 ? 'tel-station approaching' : 'tel-station';
     }
 
-    // Curve overspeed warning
-    if (t.isCurveOverspeed && t.outcome === 'running') {
+    // Curve overspeed & Stage 1–3 progressive derailment alert
+    if (t.outcome === 'derailing') {
       this.overspeedEl.classList.remove('hidden');
       const alertText = this.overspeedEl.querySelector('#hud-overspeed-text');
       if (alertText) {
-        alertText.textContent = `CURVE OVERSPEED · LIMIT ${t.curveLimitKmh} km/h`;
+        alertText.textContent =
+          t.derailStage === 2
+            ? 'DERAILMENT — BALLAST DRAG'
+            : 'DERAILMENT — LOCO ROLLING OVER';
+      }
+    } else if (t.derailStage === 1 && t.outcome === 'running') {
+      this.overspeedEl.classList.remove('hidden');
+      const alertText = this.overspeedEl.querySelector('#hud-overspeed-text');
+      if (alertText) {
+        alertText.textContent = `⚠ WHEEL CLIMB (${t.curveLimitKmh} km/h) — HIT E-BRAKE!`;
+      }
+    } else if (t.isCurveOverspeed && t.outcome === 'running') {
+      this.overspeedEl.classList.remove('hidden');
+      const alertText = this.overspeedEl.querySelector('#hud-overspeed-text');
+      if (alertText) {
+        alertText.textContent = `ZONE OVERSPEED · LIMIT ${t.curveLimitKmh} km/h`;
       }
     } else {
       this.overspeedEl.classList.add('hidden');
     }
 
-    // Ahead Curve Speed Limit / Phatak Crossing Horn Advisory
+    // Ahead 350m Speed Limit Zone / Phatak Crossing Horn Advisory (steady, zero flickering)
     if (t.outcome === 'running' && t.distanceToCrossingM > 10 && t.distanceToCrossingM < 240) {
       this.advisoryEl.classList.remove('hidden');
       this.advisoryEl.textContent = `PHATAK ${Math.round(t.distanceToCrossingM)}m · BLOW HORN`;
-    } else if (t.outcome === 'running' && t.aheadCurveLimitKmh < 120) {
+    } else if (t.outcome === 'running' && t.aheadCurveLimitKmh < 130) {
       this.advisoryEl.classList.remove('hidden');
       if (t.aheadCurveDistanceM <= 1) {
-        this.advisoryEl.textContent = `CURVE LIMIT ${t.aheadCurveLimitKmh} km/h`;
+        this.advisoryEl.textContent = `ZONE LIMIT ${t.aheadCurveLimitKmh} km/h`;
       } else {
-        this.advisoryEl.textContent = `CURVE ${t.aheadCurveLimitKmh} km/h · ${Math.round(t.aheadCurveDistanceM)}m`;
+        this.advisoryEl.textContent = `SPEED ZONE ${t.aheadCurveLimitKmh} km/h · ${Math.round(t.aheadCurveDistanceM)}m`;
       }
     } else {
       this.advisoryEl.classList.add('hidden');
@@ -507,6 +557,11 @@ export class HUD {
     } else {
       this.boardingEl.classList.add('hidden');
     }
+
+    this.focusBar.classList.toggle(
+      'hidden',
+      t.outcome === 'derailed' || t.outcome === 'stopped_success'
+    );
 
     if (t.outcome === 'stopped_success') {
       this.bannerOverlay.classList.remove('hidden');

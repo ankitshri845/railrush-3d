@@ -840,3 +840,203 @@ export function createSparkTexture(): THREE.CanvasTexture {
   tex.colorSpace = THREE.SRGBColorSpace;
   return tex;
 }
+
+export function createLocoPBRMaps(): {
+  bumpMap: THREE.CanvasTexture;
+  roughnessMap: THREE.CanvasTexture;
+} {
+  const [bCanvas, bCtx] = makeCanvas(1024, 256);
+  bCtx.fillStyle = '#909090';
+  bCtx.fillRect(0, 0, 1024, 256);
+
+  const [rCanvas, rCtx] = makeCanvas(1024, 256);
+  rCtx.fillStyle = '#585858'; // clean painted steel roughness (~0.34)
+  rCtx.fillRect(0, 0, 1024, 256);
+
+  // Panel seams & micro rivet lines
+  for (let x = 40; x < 1000; x += 56) {
+    bCtx.fillStyle = '#525252';
+    bCtx.fillRect(x, 48, 2, 204);
+    rCtx.fillStyle = '#888888';
+    rCtx.fillRect(x, 48, 2, 204);
+
+    // Subtle rivet dots along vertical seams
+    bCtx.fillStyle = '#c8c8c8';
+    for (let ry = 56; ry < 248; ry += 16) {
+      bCtx.fillRect(x + 4, ry, 2, 2);
+      bCtx.fillRect(x - 4, ry, 2, 2);
+    }
+  }
+
+  // Deep radiator louver grooves
+  const louverZones = [
+    [55, 52, 120, 30],
+    [185, 92, 75, 50],
+    [849, 52, 120, 30],
+    [764, 92, 75, 50],
+  ];
+  for (const [lx, ly, lw, lh] of louverZones) {
+    bCtx.fillStyle = '#404040';
+    bCtx.fillRect(lx, ly, lw, lh);
+    rCtx.fillStyle = '#a8a8a8';
+    rCtx.fillRect(lx, ly, lw, lh);
+    for (let sy = ly + 4; sy < ly + lh - 3; sy += 5) {
+      bCtx.fillStyle = '#d4d4d4';
+      bCtx.fillRect(lx + 3, sy, lw - 6, 2);
+    }
+  }
+
+  // Roof exhaust soot & lower underbody operational dust roughness gradient
+  const topSoot = rCtx.createLinearGradient(0, 0, 0, 56);
+  topSoot.addColorStop(0, 'rgba(210, 210, 210, 0.72)');
+  topSoot.addColorStop(1, 'rgba(100, 100, 100, 0)');
+  rCtx.fillStyle = topSoot;
+  rCtx.fillRect(0, 0, 1024, 56);
+
+  const dustGrad = rCtx.createLinearGradient(0, 204, 0, 256);
+  dustGrad.addColorStop(0, 'rgba(160, 160, 160, 0)');
+  dustGrad.addColorStop(1, 'rgba(220, 220, 220, 0.75)');
+  rCtx.fillStyle = dustGrad;
+  rCtx.fillRect(0, 204, 1024, 52);
+
+  const bumpMap = finalizeTexture(bCanvas, 1, 1, false);
+  bumpMap.wrapS = THREE.ClampToEdgeWrapping;
+  bumpMap.wrapT = THREE.ClampToEdgeWrapping;
+
+  const roughnessMap = finalizeTexture(rCanvas, 1, 1, false);
+  roughnessMap.wrapS = THREE.ClampToEdgeWrapping;
+  roughnessMap.wrapT = THREE.ClampToEdgeWrapping;
+
+  return { bumpMap, roughnessMap };
+}
+
+export function createCoachPBRMaps(): {
+  bumpMap: THREE.CanvasTexture;
+  roughnessMap: THREE.CanvasTexture;
+} {
+  const [bCanvas, bCtx] = makeCanvas(1024, 256);
+  bCtx.fillStyle = '#888888';
+  bCtx.fillRect(0, 0, 1024, 256);
+
+  const [rCanvas, rCtx] = makeCanvas(1024, 256);
+  rCtx.fillStyle = '#5c5c5c'; // painted aluminum-steel body
+  rCtx.fillRect(0, 0, 1024, 256);
+
+  // Subtle horizontal LHB beadings & metallic window band shine
+  rCtx.fillStyle = '#484848';
+  rCtx.fillRect(0, 71, 1024, 87);
+  for (const fy of [32, 48, 174, 192]) {
+    bCtx.fillStyle = '#a8a8a8';
+    bCtx.fillRect(0, fy, 1024, 2);
+  }
+
+  // Vertical coach panel & door seams + rivets
+  for (let x = 16; x < 1010; x += 85) {
+    bCtx.fillStyle = '#555555';
+    bCtx.fillRect(x, 10, 2, 238);
+    bCtx.fillStyle = '#bcbcbc';
+    for (let ry = 20; ry < 240; ry += 20) {
+      bCtx.fillRect(x + 3, ry, 2, 2);
+    }
+  }
+
+  // Door recesses & glossy passenger glass roughness (super smooth glass)
+  for (const dx of [17, 959]) {
+    bCtx.strokeStyle = '#383838';
+    bCtx.lineWidth = 3;
+    bCtx.strokeRect(dx, 46, 48, 198);
+    rCtx.fillStyle = '#181818';
+    rCtx.fillRect(dx + 11, 81, 26, 59);
+  }
+
+  const startX = 93;
+  const stepX = 85;
+  for (let i = 0; i < 10; i++) {
+    const wx = startX + i * stepX;
+    // Beveled raised window molding & deeply recessed glass
+    bCtx.fillStyle = '#bebebe';
+    bCtx.fillRect(wx - 2, 79, 69, 67);
+    bCtx.fillStyle = '#444444';
+    bCtx.fillRect(wx + 1, 82, 63, 61);
+
+    rCtx.fillStyle = '#141414'; // ultra-glossy tinted glass catches PMREM sky highlights!
+    rCtx.fillRect(wx + 1, 82, 63, 61);
+  }
+
+  // Lower skirt operational track dust
+  const dustGrad = rCtx.createLinearGradient(0, 212, 0, 256);
+  dustGrad.addColorStop(0, 'rgba(180, 180, 180, 0)');
+  dustGrad.addColorStop(1, 'rgba(235, 235, 235, 0.78)');
+  rCtx.fillStyle = dustGrad;
+  rCtx.fillRect(0, 212, 1024, 44);
+
+  const bumpMap = finalizeTexture(bCanvas, 1, 1, false);
+  bumpMap.wrapS = THREE.ClampToEdgeWrapping;
+  bumpMap.wrapT = THREE.ClampToEdgeWrapping;
+
+  const roughnessMap = finalizeTexture(rCanvas, 1, 1, false);
+  roughnessMap.wrapS = THREE.ClampToEdgeWrapping;
+  roughnessMap.wrapT = THREE.ClampToEdgeWrapping;
+
+  return { bumpMap, roughnessMap };
+}
+
+export function createCrossingRoadTexture(): THREE.CanvasTexture {
+  const [canvas, ctx] = makeCanvas(512, 256);
+  ctx.fillStyle = '#3f4348';
+  ctx.fillRect(0, 0, 512, 256);
+
+  // Subtle asphalt grain
+  let seed = 5511;
+  const rand = () => {
+    seed = (seed * 16807) % 2147483647;
+    return (seed - 1) / 2147483646;
+  };
+  for (let i = 0; i < 3500; i++) {
+    const shade = 52 + Math.floor(rand() * 26);
+    ctx.fillStyle = `rgb(${shade}, ${shade + 2}, ${shade + 5})`;
+    ctx.fillRect(rand() * 512, rand() * 256, 2, 2);
+  }
+
+  // Crisp edge lines & dashed center road line
+  ctx.fillStyle = '#e5e7eb';
+  ctx.fillRect(0, 12, 512, 7);
+  ctx.fillRect(0, 237, 512, 7);
+
+  ctx.fillStyle = '#facc15';
+  for (let x = 10; x < 512; x += 36) {
+    ctx.fillRect(x, 124, 20, 8);
+  }
+
+  // Concrete rail crossing apron across track corridors
+  ctx.fillStyle = '#737980';
+  ctx.fillRect(210, 4, 92, 248);
+  ctx.fillStyle = '#25272a';
+  ctx.fillRect(208, 0, 4, 256);
+  ctx.fillRect(300, 0, 4, 256);
+
+  const tex = finalizeTexture(canvas, 1, 1, true);
+  tex.wrapS = THREE.ClampToEdgeWrapping;
+  tex.wrapT = THREE.ClampToEdgeWrapping;
+  return tex;
+}
+
+export function createCrossingBarrierTexture(): THREE.CanvasTexture {
+  const [canvas, ctx] = makeCanvas(256, 64);
+  ctx.fillStyle = '#facc15';
+  ctx.fillRect(0, 0, 256, 64);
+
+  ctx.fillStyle = '#141414';
+  for (let x = -64; x < 320; x += 48) {
+    ctx.beginPath();
+    ctx.moveTo(x, 0);
+    ctx.lineTo(x + 24, 0);
+    ctx.lineTo(x + 56, 64);
+    ctx.lineTo(x + 32, 64);
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  return finalizeTexture(canvas, 3, 1, true);
+}
+

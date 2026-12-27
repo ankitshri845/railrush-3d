@@ -50,16 +50,21 @@ const WORLD_UP = new THREE.Vector3(0, 1, 0);
 const WAYPOINT_STEP_M = 125;
 const SAMPLE_STEP_M = 0.5;
 
+export const ZONE_LEN_M = 350;
+
 export function curvatureToSpeedLimitKmh(absKappa: number): number {
-  if (absKappa <= 0.0012) return MAX_ROUTE_SPEED_KMH;
-  const safeMs = Math.sqrt(0.95 / absKappa);
-  return Math.min(MAX_ROUTE_SPEED_KMH, Math.max(45, Math.round((safeMs * 3.6) / 5) * 5));
+  if (absKappa <= 0.0022) return MAX_ROUTE_SPEED_KMH;
+  if (absKappa <= 0.0038) return 110;
+  if (absKappa <= 0.0056) return 90;
+  if (absKappa <= 0.0078) return 75;
+  if (absKappa <= 0.0115) return 60;
+  return 45;
 }
 
 /**
  * Endless deterministic broad-gauge spline route with smooth curves,
  * ghat/hill gradients, steel-truss river bridges, level crossings,
- * speed limit lookups, and Indian Railways stations every ~2.0 km.
+ * steady 350m speed limit zones, and Indian Railways stations every ~2.0 km.
  */
 export class TrackSpline {
   private readonly waypoints: THREE.Vector3[] = [];
@@ -68,6 +73,7 @@ export class TrackSpline {
   private nextWaypointIdx = 0;
 
   private readonly frames: TrackFrame[] = [];
+  private readonly zoneSpeedCache = new Map<number, number>();
   private baseFrameIndex = 0;
   private splineHeadS = 0;
   private splineSegIdx = 0;
@@ -90,6 +96,7 @@ export class TrackSpline {
   public reset(anchorS = 220): void {
     this.waypoints.length = 0;
     this.frames.length = 0;
+    this.zoneSpeedCache.clear();
     this.baseFrameIndex = 0;
     this.splineHeadS = 0;
     this.waypointHeading = 0;
@@ -176,7 +183,7 @@ export class TrackSpline {
   }
 
   public ensureWindow(centerS: number): void {
-    const targetHeadS = centerS + 680;
+    const targetHeadS = centerS + 780;
     const minTailS = Math.max(0, centerS - 480);
 
     const posA = new THREE.Vector3();
@@ -339,35 +346,64 @@ export class TrackSpline {
     };
   }
 
-  /**
-   * Scans ahead up to 260m for upcoming speed-restricted curves to drive HUD curve warnings
-   * and speed limit signs.
-   */
-  public getAheadCurveInfo(s: number, lookaheadM = 260): AheadCurveInfo {
-    const curFrame = this.sampleAt(s);
-    const curLimit = curvatureToSpeedLimitKmh(Math.abs(curFrame.curvature));
-    if (curLimit < MAX_ROUTE_SPEED_KMH) {
-      return { hasCurve: true, limitKmh: curLimit, distanceM: 0, inCurve: true };
+  public getZoneSpeedLimitKmh(s: number): number {
+    const zoneIdx = Math.max(0, Math.floor(s / ZONE_LEN_M));
+    const cached = this.zoneSpeedCache.get(zoneIdx);
+    if (cached !== undefined) return cached;
+
+    const minS = this.baseFrameIndex * SAMPLE_STEP_M;
+    const maxS = (this.baseFrameIndex + Math.max(0, this.frames.length - 1)) * SAMPLE_STEP_M;
+    const zStart = zoneIdx * ZONE_LEN_M;
+    const zEnd = zStart + ZONE_LEN_M;
+
+    let maxAbsKappa = 0;
+    for (let zs = Math.max(minS, zStart); zs < Math.min(maxS, zEnd); zs += 10) {
+      const idx = Math.max(0, Math.min(this.frames.length - 1, Math.round(zs / SAMPLE_STEP_M) - this.baseFrameIndex));
+      const ak = Math.abs(this.frames[idx]?.curvature ?? 0);
+      if (ak > maxAbsKappa) maxAbsKappa = ak;
     }
 
-    let minLimit = MAX_ROUTE_SPEED_KMH;
-    let firstDist = 0;
+    const limit = curvatureToSpeedLimitKmh(maxAbsKappa);
+    if (maxS >= zEnd && minS <= zStart) {
+      this.zoneSpeedCache.set(zoneIdx, limit);
+    }
+    return limit;
+  }
 
-    for (let ds = 12; ds <= lookaheadM; ds += 12) {
-      const f = this.sampleAt(s + ds);
-      const lim = curvatureToSpeedLimitKmh(Math.abs(f.curvature));
-      if (lim < MAX_ROUTE_SPEED_KMH) {
-        if (lim < minLimit) {
-          minLimit = lim;
-          firstDist = ds;
-        }
-      }
+  /**
+   * Groups route curves into steady 350m Speed Limit Zones and warns 300m ahead
+   * of upcoming lower-limit zones so the HUD never flickers.
+   */
+  public getAheadCurveInfo(s: number, lookaheadM = 300): AheadCurveInfo {
+    const curZone = Math.max(0, Math.floor(s / ZONE_LEN_M));
+    const curLimit = this.getZoneSpeedLimitKmh(s);
+
+    const nextStart = (curZone + 1) * ZONE_LEN_M;
+    const distToNext = nextStart - s;
+    const nextLimit = this.getZoneSpeedLimitKmh(nextStart + 5);
+
+    if (distToNext > 0 && distToNext <= lookaheadM && nextLimit < curLimit) {
+      return {
+        hasCurve: true,
+        limitKmh: nextLimit,
+        distanceM: distToNext,
+        inCurve: false,
+      };
+    }
+
+    if (curLimit < MAX_ROUTE_SPEED_KMH) {
+      return {
+        hasCurve: true,
+        limitKmh: curLimit,
+        distanceM: 0,
+        inCurve: true,
+      };
     }
 
     return {
-      hasCurve: minLimit < MAX_ROUTE_SPEED_KMH,
-      limitKmh: minLimit,
-      distanceM: firstDist,
+      hasCurve: false,
+      limitKmh: MAX_ROUTE_SPEED_KMH,
+      distanceM: 0,
       inCurve: false,
     };
   }

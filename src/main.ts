@@ -38,7 +38,7 @@ function bootstrap(): void {
   renderer.setSize(window.innerWidth, window.innerHeight, false);
   renderer.shadowMap.type = THREE.PCFShadowMap;
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
-  renderer.toneMappingExposure = 1.08;
+  renderer.toneMappingExposure = 1.05;
 
   const applyGraphicsPreset = (preset: GraphicsPreset) => {
     stats.graphics = preset;
@@ -65,6 +65,7 @@ function bootstrap(): void {
 
   const spline = new TrackSpline();
   const environment = new Environment(scene, spline);
+  environment.initPMREM(renderer);
   const stationManager = new StationManager(scene, spline);
   const aiTrains = new AITrainManager(scene);
   const loco = new WDP4D(scene);
@@ -119,16 +120,14 @@ function bootstrap(): void {
     }
   };
 
-  // Derailment rigid-body state for player locomotive
-  const locoDerailVel = new THREE.Vector3();
-  const locoDerailAngVel = new THREE.Vector3();
-  let derailGroundY = 0;
-  const derailDq = new THREE.Quaternion();
-  const derailEuler = new THREE.Euler();
+  let prevDerailStage = 0;
+  let focusVehicleIndex = 0;
 
   const snapTrainOnTrack = (anchorS: number, keepCamera = false) => {
-    locoDerailVel.set(0, 0, 0);
-    locoDerailAngVel.set(0, 0, 0);
+    prevDerailStage = 0;
+    focusVehicleIndex = 0;
+    hud.setFocusIndex(0);
+    loco.clearParticles();
     environment.reset(anchorS);
     stationManager.reset(anchorS);
     lhbRake.reset(anchorS);
@@ -182,6 +181,11 @@ function bootstrap(): void {
       const mode = camCtrl.toggleMode();
       hud.setCameraLabel(mode);
     },
+    onFocusVehicle: (index) => {
+      focusVehicleIndex = index;
+      camCtrl.setFocusIndex(index);
+      hud.setCameraLabel(camCtrl.mode);
+    },
     onCycleWeather: () => {
       sound.unlock();
       weatherIdx = (weatherIdx + 1) % WEATHER_ORDER.length;
@@ -198,6 +202,7 @@ function bootstrap(): void {
     },
     onOpenMenu: () => {
       gameState = 'menu';
+      focusVehicleIndex = 0;
       physics.setThrottle(0);
       physics.setServiceBrake(false);
       sound.setHorn(false);
@@ -311,9 +316,24 @@ function bootstrap(): void {
   const bogieBasis = new THREE.Matrix4();
   const bogieWorldQuat = new THREE.Quaternion();
 
-  const placeTrainOnSpline = (anchorS: number) => {
+  const placeTrainOnSpline = (
+    anchorS: number,
+    latOffset = 0,
+    dropY = 0,
+    yawOffset = 0
+  ) => {
     spline.sampleInto(anchorS + BOGIE_PIVOT_OFFSET, fPos, fTan, fRight, fUp);
     spline.sampleInto(anchorS - BOGIE_PIVOT_OFFSET, rPos, rTan, rRight, rUp);
+
+    if (latOffset !== 0 || yawOffset !== 0 || dropY !== 0) {
+      const sinYaw = Math.sin(yawOffset);
+      fPos
+        .addScaledVector(fRight, latOffset + sinYaw * BOGIE_PIVOT_OFFSET)
+        .addScaledVector(fUp, dropY);
+      rPos
+        .addScaledVector(rRight, latOffset - sinYaw * BOGIE_PIVOT_OFFSET)
+        .addScaledVector(rUp, dropY);
+    }
 
     bodyMid.addVectors(fPos, rPos).multiplyScalar(0.5);
     const halfChord = fPos.distanceTo(rPos) * 0.5;
@@ -325,7 +345,7 @@ function bootstrap(): void {
     loco.root.position.copy(bodyMid);
     loco.root.quaternion.setFromRotationMatrix(bodyBasis);
 
-    // Pin Co-Co bogies at exact chord endpoints & full 3D track orientation (flush wheel-rail contact)
+    // Pin Co-Co bogies at exact chord endpoints & full 3D track orientation (flush contact)
     invRootQuat.copy(loco.root.quaternion).invert();
 
     loco.frontBogie.position.set(0, 0, halfChord);
@@ -379,47 +399,59 @@ function bootstrap(): void {
       }
     }
 
-    if (telemetry.justDerailed) {
-      const fwd = new THREE.Vector3(0, 0, 1).applyQuaternion(loco.root.quaternion).normalize();
-      const right = new THREE.Vector3(1, 0, 0).applyQuaternion(loco.root.quaternion).normalize();
-      derailGroundY = loco.root.position.y - 0.5;
-      locoDerailVel
-        .copy(fwd)
-        .multiplyScalar(telemetry.speedMs * 0.9)
-        .addScaledVector(right, telemetry.derailLateralSign * 5.2);
-      locoDerailVel.y = 2.4;
-      locoDerailAngVel.set(
-        (Math.random() - 0.5) * 0.4,
-        telemetry.derailLateralSign * 0.55,
-        telemetry.derailLateralSign * 0.85
-      );
-      lhbRake.initDerailment(telemetry.speedMs, telemetry.derailLateralSign);
+    if (telemetry.derailStage === 2 && prevDerailStage < 2) {
+      camCtrl.triggerShake(0.45);
+    } else if (telemetry.derailStage === 3 && prevDerailStage < 3) {
       sound.triggerCrash();
-      camCtrl.triggerShake(1.0);
+      camCtrl.triggerShake(0.75);
     }
+    prevDerailStage = telemetry.derailStage;
 
-    if (telemetry.outcome === 'derailed') {
-      locoDerailVel.y -= 9.81 * dt;
-      loco.root.position.addScaledVector(locoDerailVel, dt);
-      if (loco.root.position.y < derailGroundY) {
-        loco.root.position.y = derailGroundY;
-        locoDerailVel.y = Math.abs(locoDerailVel.y) * 0.25;
-        locoDerailVel.x *= Math.max(0, 1 - 2.6 * dt);
-        locoDerailVel.z *= Math.max(0, 1 - 2.6 * dt);
-        locoDerailAngVel.multiplyScalar(Math.max(0, 1 - 3.2 * dt));
-      }
-      derailEuler.set(
-        locoDerailAngVel.x * dt,
-        locoDerailAngVel.y * dt,
-        locoDerailAngVel.z * dt
+    const isDerailing =
+      telemetry.outcome === 'derailing' || telemetry.outcome === 'derailed';
+
+    if (isDerailing) {
+      // Stages 2–4: Heavy momentum ballast drag & side tip-over grounded on embankment
+      placeTrainOnSpline(
+        telemetry.s,
+        telemetry.derailLateralOffset,
+        telemetry.derailBallastDropY,
+        telemetry.derailYawRad
       );
-      derailDq.setFromEuler(derailEuler);
-      loco.root.quaternion.multiply(derailDq);
 
-      lhbRake.stepDerailment(dt, derailGroundY);
-      loco.updateVisuals(dt, 0, 0, 0, 0, false, isRaining, 0, 0, 0, 0, false);
+      const emitDust =
+        (telemetry.derailStage === 2 || telemetry.derailStage === 3) &&
+        telemetry.speedMs > 0.6;
+
+      loco.updateVisuals(
+        dt,
+        telemetry.speedMs,
+        telemetry.wheelSpinMs,
+        0,
+        1,
+        true,
+        isRaining,
+        telemetry.rollRad,
+        telemetry.bounceY,
+        telemetry.swayX,
+        telemetry.pitchRad,
+        telemetry.emitSparks,
+        emitDust,
+        3.2
+      );
+
+      lhbRake.stepProgressiveDerailment(
+        spline,
+        loco,
+        telemetry.s,
+        telemetry.derailStageTime,
+        telemetry.speedMs,
+        telemetry.derailLateralSign,
+        dt,
+        elapsed
+      );
     } else {
-      // 1. Place locomotive & bogies cleanly along broad-gauge spline
+      // Stage 0 & Stage 1 (wheel climb on rail head)
       placeTrainOnSpline(telemetry.s);
 
       loco.updateVisuals(
@@ -434,7 +466,9 @@ function bootstrap(): void {
         telemetry.bounceY,
         telemetry.swayX,
         telemetry.pitchRad,
-        telemetry.emitSparks
+        telemetry.emitSparks,
+        false,
+        telemetry.derailStage === 1 ? 3.2 : 1.0
       );
 
       // 2. Update 6 LHB Express Coaches + dynamic world-space 3D couplers & gangways
@@ -459,7 +493,16 @@ function bootstrap(): void {
       dt
     );
     stationManager.update(telemetry.s, elapsed);
-    camCtrl.update(camera, loco, spline, telemetry.s, dt);
+    const focusTarget =
+      focusVehicleIndex === 0
+        ? loco.root
+        : lhbRake.coaches[focusVehicleIndex - 1]?.root ?? loco.root;
+    camCtrl.update(camera, loco, spline, telemetry.s, dt, isDerailing, focusTarget);
+    if (isDerailing) {
+      focusVehicleIndex = 0;
+      hud.setFocusIndex(0);
+      hud.setCameraLabel(camCtrl.mode);
+    }
     sound.update(telemetry);
     hud.update(telemetry, dt);
 

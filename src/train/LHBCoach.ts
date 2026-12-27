@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { HALF_GAUGE, TrackSpline } from '../world/TrackSpline';
 import {
+  createCoachPBRMaps,
   createLHBCoachEmissiveTexture,
   createLHBCoachSideTexture,
   createLHBRearXTexture,
@@ -30,10 +31,34 @@ interface CoachVestibuleBridge {
   ribs: THREE.Mesh[];
 }
 
+let sharedCurvedCoachRoofGeo: THREE.ExtrudeGeometry | null = null;
+function getSharedCoachRoofGeo(): THREE.ExtrudeGeometry {
+  if (sharedCurvedCoachRoofGeo) return sharedCurvedCoachRoofGeo;
+  const shape = new THREE.Shape();
+  shape.moveTo(-1.53, 3.86);
+  shape.quadraticCurveTo(-0.85, 4.24, 0, 4.27);
+  shape.quadraticCurveTo(0.85, 4.24, 1.53, 3.86);
+  shape.lineTo(1.53, 3.78);
+  shape.lineTo(-1.53, 3.78);
+  shape.closePath();
+
+  const geo = new THREE.ExtrudeGeometry(shape, {
+    depth: COACH_LENGTH - 0.24,
+    bevelEnabled: true,
+    bevelThickness: 0.12,
+    bevelSize: 0.04,
+    bevelSegments: 3,
+    curveSegments: 10,
+  });
+  geo.translate(0, 0, -(COACH_LENGTH - 0.24) * 0.5);
+  sharedCurvedCoachRoofGeo = geo;
+  return geo;
+}
+
 /**
  * Indian Railways LHB Express Coach (Crimson Red & Metallic Silver-Grey)
- * with swiveling 2-axle FIAT bogies, warm glowing night windows, centrifugal curve tilt,
- * and iconic yellow "X" / "LV" + blinking red tail lamp on the last coach.
+ * with curved beveled steel roof, swiveling 2-axle FIAT bogies, warm glowing night windows,
+ * centrifugal curve tilt, and iconic yellow "X" / "LV" + blinking red tail lamp on the last coach.
  */
 export class LHBCoach {
   public readonly root = new THREE.Group();
@@ -97,17 +122,27 @@ export class LHBCoach {
     body.receiveShadow = true;
     this.bodyGroup.add(body);
 
-    // Corrugated silver-grey LHB arched roof cap + twin AC roof units
-    const roofCapGeo = new THREE.BoxGeometry(2.74, 0.28, COACH_LENGTH - 0.3);
-    const roofCap = new THREE.Mesh(roofCapGeo, sharedMats.roofMat);
-    roofCap.position.set(0, 4.02, 0);
-    roofCap.castShadow = true;
-    this.bodyGroup.add(roofCap);
+    // Smooth curved/rounded LHB corrugated steel roof + longitudinal ribs + twin AC pods
+    const curvedRoof = new THREE.Mesh(getSharedCoachRoofGeo(), sharedMats.roofMat);
+    curvedRoof.castShadow = true;
+    this.bodyGroup.add(curvedRoof);
 
-    const acPodGeo = new THREE.BoxGeometry(1.9, 0.16, 2.1);
+    const roofRibGeo = new THREE.BoxGeometry(0.06, 0.04, COACH_LENGTH - 0.5);
+    for (const [rx, ry] of [
+      [-0.85, 4.18],
+      [-0.36, 4.26],
+      [0.36, 4.26],
+      [0.85, 4.18],
+    ]) {
+      const rib = new THREE.Mesh(roofRibGeo, sharedMats.chromeMat);
+      rib.position.set(rx, ry, 0);
+      this.bodyGroup.add(rib);
+    }
+
+    const acPodGeo = new THREE.BoxGeometry(1.78, 0.14, 2.0);
     for (const az of [-6.8, 6.8]) {
       const pod = new THREE.Mesh(acPodGeo, sharedMats.roofMat);
-      pod.position.set(0, 4.2, az);
+      pod.position.set(0, 4.3, az);
       this.bodyGroup.add(pod);
     }
 
@@ -260,7 +295,11 @@ export class LHBCoach {
     speedMs: number,
     dt: number,
     elapsedSec: number,
-    bounceOffset: number
+    bounceOffset: number,
+    latOffset = 0,
+    dropY = 0,
+    yawOffset = 0,
+    rollOffset = 0
   ): void {
     const fInfo = spline.sampleInto(
       coachS + COACH_BOGIE_OFFSET,
@@ -277,6 +316,14 @@ export class LHBCoach {
       this.rUp
     );
 
+    if (latOffset !== 0 || yawOffset !== 0 || dropY !== 0) {
+      const sinYaw = Math.sin(yawOffset);
+      const frontLat = latOffset + sinYaw * COACH_BOGIE_OFFSET;
+      const rearLat = latOffset - sinYaw * COACH_BOGIE_OFFSET;
+      this.fPos.addScaledVector(this.fRight, frontLat).addScaledVector(this.fUp, dropY);
+      this.rPos.addScaledVector(this.rRight, rearLat).addScaledVector(this.rUp, dropY);
+    }
+
     this.bodyMid.addVectors(this.fPos, this.rPos).multiplyScalar(0.5);
     const chord = this.fPos.distanceTo(this.rPos);
     const halfChord = chord * 0.5;
@@ -288,7 +335,7 @@ export class LHBCoach {
     this.root.position.copy(this.bodyMid);
     this.root.quaternion.setFromRotationMatrix(this.bodyBasis);
 
-    // Pin bogies at exact chord endpoints & align 3D orientation so wheels stay 100% flush on rail heads
+    // Pin bogies at exact chord endpoints & align 3D orientation
     this.invRootQuat.copy(this.root.quaternion).invert();
 
     this.frontBogie.position.set(0, 0, halfChord);
@@ -306,7 +353,7 @@ export class LHBCoach {
     const rollRad = Math.max(-0.075, Math.min(0.075, -lateralAccel * 0.028));
 
     this.bodyGroup.position.set(0, bounceOffset, 0);
-    this.bodyGroup.rotation.set(0, 0, rollRad);
+    this.bodyGroup.rotation.set(0, 0, rollRad + rollOffset);
 
     this.wheelAngle += (speedMs / LHB_WHEEL_RADIUS) * dt;
     for (let i = 0; i < this.axles.length; i++) {
@@ -323,7 +370,8 @@ export class LHBCoach {
 
 /**
  * Manages the 6-coach LHB Express rake, dynamic world-space 3D couplers,
- * drooping air-brake hoses, flexible vestibule gangway bridges, night lighting, and derailment.
+ * drooping air-brake hoses, flexible vestibule gangway bridges, night lighting,
+ * and staggered heavy chain-reaction derailment physics.
  */
 export class LHBTrainRake {
   public readonly coaches: LHBCoach[] = [];
@@ -339,35 +387,44 @@ export class LHBTrainRake {
   private readonly pB = new THREE.Vector3();
   private readonly midP = new THREE.Vector3();
 
-  // Derailment rigid-body states for the 6 coaches
-  private readonly derailVel: THREE.Vector3[] = [];
-  private readonly derailAngVel: THREE.Vector3[] = [];
+  // Per-coach staggered derailment state
+  private readonly coachLatOffset: number[] = [];
+  private readonly coachDropY: number[] = [];
+  private readonly coachYawOffset: number[] = [];
+  private readonly coachRollOffset: number[] = [];
 
   constructor(scene: THREE.Scene) {
     const sideTex = createLHBCoachSideTexture();
+    const coachPbr = createCoachPBRMaps();
     const emissiveTex = createLHBCoachEmissiveTexture();
     const rearXTex = createLHBRearXTexture();
 
     this.sideMat = new THREE.MeshStandardMaterial({
       map: sideTex,
+      bumpMap: coachPbr.bumpMap,
+      bumpScale: 0.015,
+      roughnessMap: coachPbr.roughnessMap,
       emissiveMap: emissiveTex,
       emissive: new THREE.Color(0xffcf7a),
       emissiveIntensity: 0,
-      metalness: 0.36,
-      roughness: 0.38,
+      metalness: 0.38,
+      roughness: 0.92,
+      envMapIntensity: 1.25,
     });
 
     const sharedMats = {
       sideMat: this.sideMat,
       roofMat: new THREE.MeshStandardMaterial({
         color: 0xc9d0d8,
-        metalness: 0.58,
-        roughness: 0.34,
+        metalness: 0.65,
+        roughness: 0.3,
+        envMapIntensity: 1.3,
       }),
       crimsonMat: new THREE.MeshStandardMaterial({
         color: 0xb91c22,
-        metalness: 0.28,
-        roughness: 0.42,
+        metalness: 0.32,
+        roughness: 0.38,
+        envMapIntensity: 1.15,
       }),
       underframeMat: new THREE.MeshStandardMaterial({
         color: 0x22262b,
@@ -378,11 +435,13 @@ export class LHBTrainRake {
         color: 0x626870,
         metalness: 0.85,
         roughness: 0.28,
+        envMapIntensity: 1.25,
       }),
       chromeMat: new THREE.MeshStandardMaterial({
         color: 0xd8dde4,
-        metalness: 0.88,
-        roughness: 0.2,
+        metalness: 0.9,
+        roughness: 0.18,
+        envMapIntensity: 1.4,
       }),
       vestibuleMat: new THREE.MeshStandardMaterial({
         color: 0x1a1c1f,
@@ -390,8 +449,9 @@ export class LHBTrainRake {
       }),
       rearLVMat: new THREE.MeshStandardMaterial({
         map: rearXTex,
-        metalness: 0.24,
-        roughness: 0.44,
+        metalness: 0.28,
+        roughness: 0.4,
+        envMapIntensity: 1.1,
       }),
     };
 
@@ -401,8 +461,10 @@ export class LHBTrainRake {
       );
       this.coachS.push(0);
       this.coachVelOffset.push(0);
-      this.derailVel.push(new THREE.Vector3());
-      this.derailAngVel.push(new THREE.Vector3());
+      this.coachLatOffset.push(0);
+      this.coachDropY.push(0);
+      this.coachYawOffset.push(0);
+      this.coachRollOffset.push(0);
     }
 
     // Build Dynamic WDP-4D <-> Coach 1 CBC Coupler + Twin Drooping Air-Brake Hoses
@@ -478,8 +540,10 @@ export class LHBTrainRake {
     for (let i = 0; i < COACH_COUNT; i++) {
       this.coachS[i] = locoS - FIRST_COACH_OFFSET - i * COACH_SPACING;
       this.coachVelOffset[i] = 0;
-      this.derailVel[i].set(0, 0, 0);
-      this.derailAngVel[i].set(0, 0, 0);
+      this.coachLatOffset[i] = 0;
+      this.coachDropY[i] = 0;
+      this.coachYawOffset[i] = 0;
+      this.coachRollOffset[i] = 0;
     }
     this.setConnectorsVisible(true);
   }
@@ -495,56 +559,91 @@ export class LHBTrainRake {
     }
   }
 
-  public initDerailment(speedMs: number, lateralSign: number): void {
-    const fwd = new THREE.Vector3();
-    const right = new THREE.Vector3();
+  /**
+   * Stages 2–4 real-life staggered (~0.35 s delay per coach) derailment chain reaction:
+   * front 3 coaches drift into a heavy grounded zig-zag/jackknife on the ballast,
+   * while rear coaches brake hard mostly upright along the rails. Zero toy bounces.
+   */
+  public stepProgressiveDerailment(
+    spline: TrackSpline,
+    loco: WDP4D,
+    locoS: number,
+    stageTime: number,
+    speedMs: number,
+    lateralSign: number,
+    dt: number,
+    elapsedSec: number
+  ): void {
+    if (this.coachS[0] === 0 && locoS > 50) {
+      this.reset(locoS);
+    }
+
+    const maxLat = [
+      lateralSign * 2.55,
+      -lateralSign * 1.45,
+      lateralSign * 0.95,
+      lateralSign * 0.25,
+      -lateralSign * 0.14,
+      0,
+    ];
+    const maxYaw = [
+      lateralSign * 0.21,
+      -lateralSign * 0.25,
+      lateralSign * 0.15,
+      lateralSign * 0.04,
+      -lateralSign * 0.02,
+      0,
+    ];
+    const maxRoll = [
+      lateralSign * 0.44,
+      -lateralSign * 0.22,
+      lateralSign * 0.13,
+      lateralSign * 0.04,
+      0,
+      0,
+    ];
+    const maxDrop = [-0.28, -0.22, -0.16, -0.06, 0, 0];
 
     for (let i = 0; i < COACH_COUNT; i++) {
-      this.coaches[i].root.updateMatrixWorld(true);
-      fwd.set(0, 0, 1).applyQuaternion(this.coaches[i].root.quaternion).normalize();
-      right.set(1, 0, 0).applyQuaternion(this.coaches[i].root.quaternion).normalize();
+      // Staggered ~0.35s reaction per coach
+      const localT = Math.max(0, stageTime - i * 0.35);
+      const frac = Math.min(1, localT / 2.1);
+      const eased = 1 - Math.pow(1 - frac, 2.3);
 
-      const sideKick = lateralSign * (2.5 + Math.random() * 3.8);
-      this.derailVel[i]
-        .copy(fwd)
-        .multiplyScalar(speedMs * (0.85 - i * 0.04))
-        .addScaledVector(right, sideKick);
-      this.derailVel[i].y = 1.1 + Math.random() * 1.8;
+      this.coachLatOffset[i] = maxLat[i] * eased;
+      this.coachYawOffset[i] = maxYaw[i] * eased;
+      this.coachRollOffset[i] = maxRoll[i] * eased;
+      this.coachDropY[i] = maxDrop[i] * eased;
 
-      this.derailAngVel[i].set(
-        (Math.random() - 0.5) * 0.55,
-        (Math.random() - 0.5) * 0.85 + lateralSign * 0.25,
-        lateralSign * (0.45 + Math.random() * 0.75)
+      // Slight heavy bunching compression during derail deceleration
+      const compress = i < 3 ? eased * 0.22 : eased * 0.08;
+      const targetS =
+        i === 0
+          ? locoS - (FIRST_COACH_OFFSET - compress)
+          : this.coachS[i - 1] - (COACH_SPACING - compress);
+      const slackError = targetS - this.coachS[i];
+      this.coachS[i] += slackError * Math.min(1, dt * 16);
+
+      const thudBounce =
+        speedMs > 0.6 && localT > 0
+          ? Math.sin(this.coachS[i] * 7.8 + i * 1.4) * 0.04 * Math.min(1, speedMs / 16)
+          : 0;
+
+      this.coaches[i].update(
+        spline,
+        this.coachS[i],
+        speedMs,
+        dt,
+        elapsedSec,
+        thudBounce,
+        this.coachLatOffset[i],
+        this.coachDropY[i],
+        this.coachYawOffset[i],
+        this.coachRollOffset[i]
       );
     }
-  }
 
-  public stepDerailment(dt: number, groundY: number): void {
-    const dq = new THREE.Quaternion();
-    const euler = new THREE.Euler();
-
-    for (let i = 0; i < COACH_COUNT; i++) {
-      const root = this.coaches[i].root;
-      const vel = this.derailVel[i];
-      const ang = this.derailAngVel[i];
-
-      vel.y -= 9.81 * dt;
-      root.position.addScaledVector(vel, dt);
-
-      const floorY = groundY - 0.15;
-      if (root.position.y < floorY) {
-        root.position.y = floorY;
-        vel.y = Math.abs(vel.y) * 0.22;
-        vel.x *= Math.max(0, 1 - 2.6 * dt);
-        vel.z *= Math.max(0, 1 - 2.6 * dt);
-        ang.multiplyScalar(Math.max(0, 1 - 3.2 * dt));
-      }
-
-      euler.set(ang.x * dt, ang.y * dt, ang.z * dt);
-      dq.setFromEuler(euler);
-      root.quaternion.multiply(dq);
-    }
-    this.setConnectorsVisible(false);
+    this.updateDynamicConnectors(loco);
   }
 
   public update(
@@ -595,24 +694,31 @@ export class LHBTrainRake {
     this.coaches[0].bodyGroup.localToWorld(this.pB);
 
     this.midP.addVectors(this.pA, this.pB).multiplyScalar(0.5);
-    const locoGap = Math.max(0.25, this.pA.distanceTo(this.pB));
+    const rawLocoGap = this.pA.distanceTo(this.pB);
+    const locoBridgeVis = rawLocoGap < 2.25 && Math.abs(this.coachLatOffset[0]) < 0.9;
+    this.locoBridge.bar.visible = locoBridgeVis;
+    this.locoBridge.head.visible = locoBridgeVis;
+    this.locoBridge.hosesGroup.visible = locoBridgeVis;
 
-    this.locoBridge.bar.position.copy(this.midP);
-    this.locoBridge.bar.lookAt(this.pB);
-    this.locoBridge.bar.scale.set(1, 1, locoGap + 0.16);
+    if (locoBridgeVis) {
+      const locoGap = Math.max(0.25, rawLocoGap);
+      this.locoBridge.bar.position.copy(this.midP);
+      this.locoBridge.bar.lookAt(this.pB);
+      this.locoBridge.bar.scale.set(1, 1, locoGap + 0.16);
 
-    this.locoBridge.head.position.copy(this.midP);
-    this.locoBridge.head.lookAt(this.pB);
+      this.locoBridge.head.position.copy(this.midP);
+      this.locoBridge.head.lookAt(this.pB);
 
-    // Drooping air-brake hoses anchored slightly lower at y = 0.88
-    this.pA.set(0, 0.88, -10.74);
-    loco.bodyGroup.localToWorld(this.pA);
-    this.pB.set(0, 0.88, COACH_LENGTH * 0.5);
-    this.coaches[0].bodyGroup.localToWorld(this.pB);
-    this.midP.addVectors(this.pA, this.pB).multiplyScalar(0.5);
-    this.locoBridge.hosesGroup.position.copy(this.midP);
-    this.locoBridge.hosesGroup.lookAt(this.pB);
-    this.locoBridge.hosesGroup.scale.set(1, 1, Math.max(0.3, this.pA.distanceTo(this.pB)));
+      // Drooping air-brake hoses anchored slightly lower at y = 0.88
+      this.pA.set(0, 0.88, -10.74);
+      loco.bodyGroup.localToWorld(this.pA);
+      this.pB.set(0, 0.88, COACH_LENGTH * 0.5);
+      this.coaches[0].bodyGroup.localToWorld(this.pB);
+      this.midP.addVectors(this.pA, this.pB).multiplyScalar(0.5);
+      this.locoBridge.hosesGroup.position.copy(this.midP);
+      this.locoBridge.hosesGroup.lookAt(this.pB);
+      this.locoBridge.hosesGroup.scale.set(1, 1, Math.max(0.3, this.pA.distanceTo(this.pB)));
+    }
 
     // 2. Coach i Rear <-> Coach i+1 Front (CBC Coupler + Flexible Ribbed Vestibule Gangway)
     for (let i = 0; i < COACH_COUNT - 1; i++) {
@@ -627,8 +733,16 @@ export class LHBTrainRake {
       rearCoach.bodyGroup.localToWorld(this.pB);
 
       this.midP.addVectors(this.pA, this.pB).multiplyScalar(0.5);
-      const cGap = Math.max(0.25, this.pA.distanceTo(this.pB));
+      const rawCGap = this.pA.distanceTo(this.pB);
+      const bridgeVis =
+        rawCGap < 2.1 && Math.abs(this.coachLatOffset[i] - this.coachLatOffset[i + 1]) < 0.95;
 
+      bridge.bar.visible = bridgeVis;
+      bridge.head.visible = bridgeVis;
+      bridge.gangwayGroup.visible = bridgeVis;
+      if (!bridgeVis) continue;
+
+      const cGap = Math.max(0.25, rawCGap);
       bridge.bar.position.copy(this.midP);
       bridge.bar.lookAt(this.pB);
       bridge.bar.scale.set(1, 1, cGap + 0.14);
