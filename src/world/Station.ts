@@ -54,6 +54,9 @@ export class StationManager {
       color: 0xfacc15,
       roughness: 0.72,
       metalness: 0.05,
+      polygonOffset: true,
+      polygonOffsetFactor: -1,
+      polygonOffsetUnits: -1,
     });
     this.steelMat = new THREE.MeshStandardMaterial({
       color: 0x3b4852,
@@ -357,23 +360,29 @@ export class StationManager {
       opacity: 0.28,
       side: THREE.DoubleSide,
       depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -2,
     });
     const stopBorderMat = new THREE.MeshBasicMaterial({
       color: 0x4ade80,
       transparent: true,
       opacity: 0.85,
+      polygonOffset: true,
+      polygonOffsetFactor: -1,
+      polygonOffsetUnits: -1,
     });
 
     const trackGlowGeo = new THREE.PlaneGeometry(2.35, zoneLen);
     trackGlowGeo.rotateX(-Math.PI / 2);
     const trackGlow = new THREE.Mesh(trackGlowGeo, stopGlowMat);
-    trackGlow.position.set(0, 0.03, 0);
+    trackGlow.position.set(0, 0.025, 0);
     group.add(trackGlow);
     disposableGeos.push(trackGlowGeo);
 
     const framePillarGeo = new THREE.BoxGeometry(0.14, 3.6, 0.14);
     const archGeo = new THREE.BoxGeometry(3.08, 0.14, 0.14);
-    const platStripGeo = new THREE.BoxGeometry(0.45, 0.06, zoneLen);
+    const platStripGeo = new THREE.BoxGeometry(0.45, 0.05, zoneLen);
     disposableGeos.push(framePillarGeo, archGeo, platStripGeo);
 
     for (const zEdge of [-zoneLen * 0.5, zoneLen * 0.5]) {
@@ -388,7 +397,7 @@ export class StationManager {
     }
 
     const platStrip = new THREE.Mesh(platStripGeo, stopBorderMat);
-    platStrip.position.set(1.94, platformTopY + 0.03, 0);
+    platStrip.position.set(1.94, platformTopY + 0.04, 0);
     group.add(platStrip);
 
     const stopBoardTex = createStationBoardTexture('STOP', 'लोको स्टॉप', 'WDP-4D TARGET');

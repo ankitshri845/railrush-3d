@@ -1,10 +1,26 @@
 import {
+  FIRST_STATION_S,
   MAX_ROUTE_SPEED_KMH,
+  STATION_INTERVAL_M,
+  STOP_ZONE_HALF_LEN,
   StationDef,
   TrackSpline,
 } from '../world/TrackSpline';
 
 export type RunOutcome = 'running' | 'boarding' | 'stopped_success' | 'derailing' | 'derailed';
+export type CarType = 'passenger' | 'freight';
+
+export const MAX_CONSIST_CARS = 24;
+export const LOCO_MASS_TONNES = 123;
+export const PASSENGER_CAR_TONNES = 45;
+export const FREIGHT_CAR_TONNES = 80;
+export const START_S = 680;
+
+export function computeConsistTonnes(carCount: number, carType: CarType): number {
+  const count = Math.max(0, Math.min(MAX_CONSIST_CARS, Math.round(carCount)));
+  const perCar = carType === 'freight' ? FREIGHT_CAR_TONNES : PASSENGER_CAR_TONNES;
+  return LOCO_MASS_TONNES + count * perCar;
+}
 
 export interface TrainTelemetry {
   s: number;
@@ -13,9 +29,16 @@ export interface TrainTelemetry {
   speedKmh: number;
   throttleNotch: number;
   engineLoad: number;
+  carCount: number;
+  carType: CarType;
+  loadTonnes: number;
+  staticLoadFrac: number;
   serviceBrakeHeld: boolean;
   emergencyBrakeActive: boolean;
   brakePressure: number;
+  brakePipeBar: number;
+  airReleaseIntensity: number;
+  sanderActive: boolean;
   isWetRail: boolean;
   isWheelSlip: boolean;
   slopePercent: number;
@@ -27,6 +50,8 @@ export interface TrainTelemetry {
   emitSparks: boolean;
   railJointTriggered: boolean;
   sleeperThudTriggered: boolean;
+  couplerSlackJerkTriggered: boolean;
+  justTriggeredEBrake: boolean;
   justDerailed: boolean;
   derailStage: 0 | 1 | 2 | 3 | 4;
   wheelClimbProgress: number;
@@ -60,25 +85,19 @@ export interface TrainTelemetry {
   toastId: number;
 }
 
-export const START_S = 190;
-// Loco (~123 t) + 6 LHB Express Coaches (6 x 41 t) = 369 tonnes
-const MASS_KG = 369_000;
 const DIESEL_RAIL_POWER_W = 3_150_000; // 4,500 HP diesel-electric prime mover (WDP-4D)
 const DIESEL_MAX_TRACTIVE_N = 405_000;
 const ELECTRIC_RAIL_POWER_W = 4_470_000; // 6,000 HP 3-phase electric (WAP-7)
 const ELECTRIC_MAX_TRACTIVE_N = 425_000;
 const BOARDING_DURATION_SEC = 4.0;
-const MAX_SERVICE_BRAKE_N = 430_000;
-const EMERGENCY_BRAKE_N = 840_000;
 const GRAVITY = 9.81;
 
 /**
- * Custom 1D spline train physics for WDP-4D / WAP-7 + 6 LHB Express Coaches:
- * - 8-notch throttle with governor lag (faster 3-phase electric acceleration for WAP-7)
- * - Distributed service & emergency air brakes (+35% stopping distance in Monsoon Rain)
- * - Wet-rail wheel slip at low speed + high throttle
- * - Steady 350m curve speed limit zones + 4-stage progressive derailment physics
- * - 4-second station boarding sequence, level crossing horn bonus, and live score/star ratings
+ * Custom 1D spline train physics for WDP-4D / WAP-7 + 0-24 passenger/freight cars:
+ * - Cumulative tonnage: 123t loco + N * (45t LHB / 80t loaded BOXN wagon)
+ * - Every attached car scales inertia, rolling resistance, grade gravity, aero drag & BP lag
+ * - Heavy-load / uphill / wet-rail wheel slip with HUD SANDER adhesion recovery
+ * - Spring-damper micro-movement & 2-stage curve overspeed / derailment
  */
 export class TrainPhysics {
   private readonly spline: TrackSpline;
@@ -91,9 +110,20 @@ export class TrainPhysics {
   private railPowerW = DIESEL_RAIL_POWER_W;
   private maxTractionN = DIESEL_MAX_TRACTIVE_N;
 
+  public carCount = 6;
+  public carType: CarType = 'passenger';
+
   public serviceBrakeHeld = false;
   public emergencyBrakeActive = false;
+  public sanderHeld = false;
+  private frontBpBar = 5.0;
+  private rearBpBar = 5.0;
+  private brakePipeBar = 5.0;
   private brakePressure = 0;
+  private airReleaseIntensity = 0;
+  private pendingEBrakeHaptic = false;
+  private slipHoldTimer = 0;
+  private slackImpulseTimer = 0;
   public isWetRail = false;
 
   private rollRad = 0;
@@ -104,7 +134,9 @@ export class TrainPhysics {
   private swayVel = 0;
   private pitchRad = 0;
   private pitchVel = 0;
+  private lastAccelMs2 = 0;
   private lastJointIndex = 0;
+  private lastSwitchIndex = 0;
   private lastThudDist = 0;
 
   private activeStationIndex = 0;
@@ -118,10 +150,10 @@ export class TrainPhysics {
   public stopStars = 0;
 
   // 4-Stage progressive derailment state
-  private derailTimer = 0; // Stage 1 wheel climb progress timer (0..1.2s)
+  private derailTimer = 0;
   private derailStage: 0 | 1 | 2 | 3 | 4 = 0;
-  private derailStageTime = 0; // Elapsed seconds since Stage 2 ballast drop onset
-  private derailStoppedTimer = 0; // Extra hold after reaching 0 km/h before modal fade-in
+  private derailStageTime = 0;
+  private derailStoppedTimer = 0;
   private derailLateralOffset = 0;
   private derailBallastDropY = 0;
   private derailYawRad = 0;
@@ -153,6 +185,43 @@ export class TrainPhysics {
     this.maxTractionN = isElectric ? ELECTRIC_MAX_TRACTIVE_N : DIESEL_MAX_TRACTIVE_N;
   }
 
+  public setConsist(carCount: number, carType: CarType): void {
+    this.carCount = Math.max(0, Math.min(MAX_CONSIST_CARS, Math.round(carCount)));
+    this.carType = carType;
+  }
+
+  public getConsistSpecs() {
+    const isFreight = this.carType === 'freight';
+    const perCarTonnes = isFreight ? FREIGHT_CAR_TONNES : PASSENGER_CAR_TONNES;
+    const tonnes = LOCO_MASS_TONNES + this.carCount * perCarTonnes;
+    const massKg = tonnes * 1000;
+    const cdA = 6.2 + this.carCount * (isFreight ? 0.72 : 0.44);
+    const rollingBase =
+      (LOCO_MASS_TONNES * 0.00115 +
+        this.carCount * perCarTonnes * (isFreight ? 0.00165 : 0.00138)) /
+      tonnes;
+    const maxServiceBrakeN = 162_000 + this.carCount * (isFreight ? 31_000 : 35_000);
+    const emergencyBrakeN = 265_000 + this.carCount * (isFreight ? 54_000 : 62_000);
+    const propDelaySec = 0.45 + this.carCount * (isFreight ? 0.24 : 0.16);
+    const rechargeRateBarPerSec = Math.max(0.18, 1.05 / (1 + this.carCount * 0.11));
+    const staticLoadFrac = Math.min(1, (tonnes - LOCO_MASS_TONNES) / 1400);
+    return {
+      tonnes,
+      massKg,
+      cdA,
+      rollingBase,
+      maxServiceBrakeN,
+      emergencyBrakeN,
+      propDelaySec,
+      rechargeRateBarPerSec,
+      staticLoadFrac,
+    };
+  }
+
+  public setSander(held: boolean): void {
+    this.sanderHeld = held;
+  }
+
   public reset(): void {
     this.s = START_S;
     this.speedMs = 0;
@@ -160,7 +229,15 @@ export class TrainPhysics {
     this.engineLoad = 0;
     this.serviceBrakeHeld = false;
     this.emergencyBrakeActive = false;
+    this.sanderHeld = false;
+    this.frontBpBar = 5.0;
+    this.rearBpBar = 5.0;
+    this.brakePipeBar = 5.0;
     this.brakePressure = 0;
+    this.airReleaseIntensity = 0;
+    this.pendingEBrakeHaptic = false;
+    this.slipHoldTimer = 0;
+    this.slackImpulseTimer = 0;
     this.rollRad = 0;
     this.rollVel = 0;
     this.bounceY = 0;
@@ -169,7 +246,9 @@ export class TrainPhysics {
     this.swayVel = 0;
     this.pitchRad = 0;
     this.pitchVel = 0;
+    this.lastAccelMs2 = 0;
     this.lastJointIndex = Math.floor(START_S / 13);
+    this.lastSwitchIndex = Math.floor(START_S / 280);
     this.lastThudDist = 0;
     this.activeStationIndex = 0;
     this.stationCleared = false;
@@ -204,17 +283,32 @@ export class TrainPhysics {
   }
 
   /**
-   * Restores the train cleanly back onto the spline before the curve where it derailed.
+   * Restores the train cleanly onto a straight track segment before the curve where it derailed.
    */
   public resetOnTrack(): number {
-    this.s = Math.max(START_S, this.safeRestoreS);
-    this.spline.ensureWindow(this.s);
+    const consistTailM = 28 + this.carCount * 24.3;
+    const restoreBase = Math.max(START_S, Math.min(this.safeRestoreS, this.s - 80));
+    this.s = this.spline.findSafeStraightRestoreS(
+      Math.max(START_S, restoreBase + 80),
+      START_S,
+      consistTailM
+    );
+    this.safeRestoreS = this.s;
+
     this.speedMs = 0;
     this.throttleNotch = 0;
     this.engineLoad = 0;
     this.serviceBrakeHeld = false;
     this.emergencyBrakeActive = false;
+    this.sanderHeld = false;
+    this.frontBpBar = 5.0;
+    this.rearBpBar = 5.0;
+    this.brakePipeBar = 5.0;
     this.brakePressure = 0;
+    this.airReleaseIntensity = 0;
+    this.pendingEBrakeHaptic = false;
+    this.slipHoldTimer = 0;
+    this.slackImpulseTimer = 0;
     this.rollRad = 0;
     this.rollVel = 0;
     this.bounceY = 0;
@@ -223,6 +317,11 @@ export class TrainPhysics {
     this.swayVel = 0;
     this.pitchRad = 0;
     this.pitchVel = 0;
+    this.lastAccelMs2 = 0;
+    this.lastJointIndex = Math.floor(this.s / 13);
+    this.lastSwitchIndex = Math.floor(this.s / 280);
+    this.lastThudDist = 0;
+
     this.derailTimer = 0;
     this.derailStage = 0;
     this.derailStageTime = 0;
@@ -231,8 +330,20 @@ export class TrainPhysics {
     this.derailBallastDropY = 0;
     this.derailYawRad = 0;
     this.derailRollRad = 0;
+    this.derailSpeedSnapshotMs = 0;
+    this.derailLateralSign = 1;
     this.derailReason = '';
     this.outcome = 'running';
+
+    this.activeStationIndex = Math.max(
+      0,
+      Math.floor((this.s - (FIRST_STATION_S + STOP_ZONE_HALF_LEN + 20)) / STATION_INTERVAL_M) + 1
+    );
+    this.stationCleared = false;
+    this.stopHoldTimer = 0;
+    this.boardingTimer = 0;
+    this.lastCheckedStarterIdx = this.activeStationIndex - 1;
+
     this.pushToast('RERAILED SAFELY ON TRACK');
     return this.s;
   }
@@ -253,6 +364,11 @@ export class TrainPhysics {
       this.outcome = 'running';
       this.stopHoldTimer = 0;
       this.emergencyBrakeActive = false;
+      this.serviceBrakeHeld = false;
+      this.frontBpBar = 5.0;
+      this.rearBpBar = 5.0;
+      this.brakePipeBar = 5.0;
+      this.brakePressure = 0;
     }
   }
 
@@ -279,6 +395,7 @@ export class TrainPhysics {
     this.emergencyBrakeActive = !this.emergencyBrakeActive;
     if (this.emergencyBrakeActive) {
       this.throttleNotch = 0;
+      this.pendingEBrakeHaptic = true;
     }
   }
 
@@ -357,6 +474,9 @@ export class TrainPhysics {
       }
 
       const f = this.spline.sampleAt(this.s);
+      const cfgD = this.getConsistSpecs();
+      const justEBrakeD = this.pendingEBrakeHaptic;
+      this.pendingEBrakeHaptic = false;
       return {
         s: this.s,
         speedMs: this.speedMs,
@@ -364,9 +484,16 @@ export class TrainPhysics {
         speedKmh: this.speedMs * 3.6,
         throttleNotch: 0,
         engineLoad: 0,
+        carCount: this.carCount,
+        carType: this.carType,
+        loadTonnes: cfgD.tonnes,
+        staticLoadFrac: cfgD.staticLoadFrac,
         serviceBrakeHeld: false,
         emergencyBrakeActive: this.emergencyBrakeActive,
         brakePressure: 1,
+        brakePipeBar: 0,
+        airReleaseIntensity: 0,
+        sanderActive: false,
         isWetRail: this.isWetRail,
         isWheelSlip: false,
         slopePercent: f.slope * 100,
@@ -378,6 +505,8 @@ export class TrainPhysics {
         emitSparks: this.speedMs > 1.8,
         railJointTriggered: false,
         sleeperThudTriggered,
+        couplerSlackJerkTriggered: false,
+        justTriggeredEBrake: justEBrakeD,
         justDerailed: false,
         derailStage: this.derailStage,
         wheelClimbProgress: 1,
@@ -414,6 +543,8 @@ export class TrainPhysics {
 
     if (this.outcome === 'derailed') {
       const f = this.spline.sampleAt(this.s);
+      const cfgF = this.getConsistSpecs();
+      this.pendingEBrakeHaptic = false;
       return {
         s: this.s,
         speedMs: 0,
@@ -421,9 +552,16 @@ export class TrainPhysics {
         speedKmh: 0,
         throttleNotch: 0,
         engineLoad: 0,
+        carCount: this.carCount,
+        carType: this.carType,
+        loadTonnes: cfgF.tonnes,
+        staticLoadFrac: cfgF.staticLoadFrac,
         serviceBrakeHeld: false,
         emergencyBrakeActive: false,
         brakePressure: 0,
+        brakePipeBar: 0,
+        airReleaseIntensity: 0,
+        sanderActive: false,
         isWetRail: this.isWetRail,
         isWheelSlip: false,
         slopePercent: f.slope * 100,
@@ -435,6 +573,8 @@ export class TrainPhysics {
         emitSparks: false,
         railJointTriggered: false,
         sleeperThudTriggered: false,
+        couplerSlackJerkTriggered: false,
+        justTriggeredEBrake: false,
         justDerailed: false,
         derailStage: 4,
         wheelClimbProgress: 1,
@@ -469,76 +609,155 @@ export class TrainPhysics {
       };
     }
 
-    const frame = this.spline.sampleAt(this.s);
+    const justTriggeredEBrake = this.pendingEBrakeHaptic;
+    this.pendingEBrakeHaptic = false;
 
-    // 1. Governor load & brake pressure dynamics
+    const frame = this.spline.sampleAt(this.s);
+    const cfg = this.getConsistSpecs();
+    const massKg = cfg.massKg;
+    const prevSpeedMs = this.speedMs;
+
+    // 1. Governor load & simulated 5.0 bar Brake Pipe (BP) air-brake dynamics scaled cumulatively by car count
     const targetLoad =
       this.emergencyBrakeActive || this.outcome !== 'running'
         ? 0
-        : Math.pow(this.throttleNotch / 8, 1.12);
+        : Math.pow(this.throttleNotch / 8, 1.26);
 
-    const loadRate = targetLoad > this.engineLoad ? 0.78 : 1.4;
+    const loadRate = targetLoad > this.engineLoad ? 0.76 : 1.35;
     this.engineLoad += (targetLoad - this.engineLoad) * Math.min(1, loadRate * dt * 2.2);
 
+    const prevFrontBp = this.frontBpBar;
+    let frontTargetBp = 5.0;
+    let bpRate = cfg.rechargeRateBarPerSec;
+    let propTau = cfg.propDelaySec * 0.72;
+
     if (this.emergencyBrakeActive) {
-      this.brakePressure = 1;
+      frontTargetBp = 0.0;
+      bpRate = 3.6;
+      propTau = Math.max(0.42, cfg.propDelaySec * 0.52);
     } else if (this.serviceBrakeHeld) {
-      this.brakePressure = Math.min(1, this.brakePressure + dt * 1.15);
-    } else {
-      this.brakePressure = Math.max(0, this.brakePressure - dt * 1.55);
+      frontTargetBp = 3.25;
+      bpRate = 1.45;
+      propTau = cfg.propDelaySec * 0.85;
     }
 
-    // 2. Wet-Rail Wheel Slip & Longitudinal Forces
+    if (frontTargetBp < this.frontBpBar) {
+      this.frontBpBar = Math.max(frontTargetBp, this.frontBpBar - bpRate * dt);
+    } else if (frontTargetBp > this.frontBpBar) {
+      this.frontBpBar = Math.min(frontTargetBp, this.frontBpBar + bpRate * dt);
+    }
+
+    this.rearBpBar += (this.frontBpBar - this.rearBpBar) * (1 - Math.exp(-dt / Math.max(0.15, propTau)));
+    this.brakePipeBar = Math.max(0, Math.min(5.0, 0.42 * this.frontBpBar + 0.58 * this.rearBpBar));
+
+    const bpDropSpeed = Math.max(0, prevFrontBp - this.frontBpBar) / Math.max(dt, 0.001);
+    const targetReleaseHiss =
+      bpDropSpeed > 0.12
+        ? Math.min(1, bpDropSpeed / 1.35)
+        : this.serviceBrakeHeld && this.frontBpBar > 3.28
+        ? 0.35
+        : 0;
+    this.airReleaseIntensity +=
+      (targetReleaseHiss - this.airReleaseIntensity) * Math.min(1, dt * 10);
+
+    const serviceNorm = Math.max(0, Math.min(1, (5.0 - this.brakePipeBar) / 1.75));
+    const emergNorm = Math.max(0, Math.min(1, (3.25 - this.brakePipeBar) / 2.25));
+    this.brakePressure += (serviceNorm - this.brakePressure) * Math.min(1, dt * 3.4);
+
+    // 2. Adhesion, Wheel Slip, SANDER & Cumulative Longitudinal Forces
     const speedKmhPre = this.speedMs * 3.6;
-    const isWheelSlip =
-      this.isWetRail &&
+    const uphillGrade = frame.slope > 0.0026;
+    const isHeavyHaul = cfg.tonnes >= 520 || (this.carType === 'freight' && this.carCount >= 4);
+    const highThrottleLowSpeed =
       this.outcome === 'running' &&
       !this.serviceBrakeHeld &&
       !this.emergencyBrakeActive &&
-      this.throttleNotch >= 5 &&
-      speedKmhPre < 40;
+      this.throttleNotch >= 6 &&
+      this.engineLoad > 0.42 &&
+      ((this.isWetRail && speedKmhPre < 45) ||
+        (isHeavyHaul && speedKmhPre < 25) ||
+        (uphillGrade && this.carCount > 0 && speedKmhPre < 29) ||
+        (this.throttleNotch === 8 && speedKmhPre < 12));
+
+    if (
+      this.sanderHeld ||
+      this.throttleNotch <= 4 ||
+      this.serviceBrakeHeld ||
+      this.emergencyBrakeActive
+    ) {
+      this.slipHoldTimer = 0;
+    } else if (highThrottleLowSpeed) {
+      this.slipHoldTimer = 0.38;
+    } else {
+      this.slipHoldTimer = Math.max(0, this.slipHoldTimer - dt);
+    }
+
+    const isWheelSlip = this.slipHoldTimer > 0 && !this.sanderHeld;
 
     let tractiveForce = 0;
     if (this.engineLoad > 0.002 && !this.serviceBrakeHeld && !this.emergencyBrakeActive) {
       const notchPower = this.railPowerW * this.engineLoad;
-      const notchMaxTraction = this.maxTractionN * (0.24 + 0.76 * (this.throttleNotch / 8));
-      const vEff = Math.max(this.speedMs, 2.0);
+      const notchMaxTraction =
+        this.maxTractionN * (0.1 + 0.9 * Math.pow(this.throttleNotch / 8, 1.08));
+      const vEff = Math.max(this.speedMs, 2.2);
       tractiveForce = Math.min(notchMaxTraction, notchPower / vEff);
       if (isWheelSlip) {
-        const slipMod = 0.54 + 0.14 * Math.sin(this.simTime * 22);
+        const slipMod = 0.32 + 0.08 * Math.sin(this.simTime * 24);
         tractiveForce *= slipMod;
+      } else if (this.sanderHeld) {
+        tractiveForce *= 1.04;
       }
     }
 
     const wheelSpinMs = isWheelSlip
-      ? this.speedMs + (this.throttleNotch - 3.5) * 2.1
+      ? Math.max(this.speedMs + 5.5, 13.5 + this.throttleNotch * 2.1)
       : this.speedMs;
 
     const rollingRes =
-      this.speedMs > 0.01 ? MASS_KG * GRAVITY * (0.0014 + 0.000032 * this.speedMs) : 0;
-    const aeroDrag = 0.5 * 1.225 * 11.2 * 1.35 * this.speedMs * this.speedMs;
-    const slopeForce = -MASS_KG * GRAVITY * frame.slope;
+      this.speedMs > 0.01 ? massKg * GRAVITY * (cfg.rollingBase + 0.000032 * this.speedMs) : 0;
+    const aeroDrag = 0.5 * 1.225 * cfg.cdA * this.speedMs * this.speedMs;
+    const slopeForce = -massKg * GRAVITY * frame.slope;
 
-    // Wet rails in Monsoon Rain reduce brake friction (~35% longer braking distance)
-    const wetBrakeFactor = this.isWetRail ? 0.74 : 1.0;
-    const brakeForce =
-      (this.emergencyBrakeActive
-        ? EMERGENCY_BRAKE_N
-        : MAX_SERVICE_BRAKE_N * this.brakePressure) * wetBrakeFactor;
+    // Wet rails in Monsoon Rain reduce brake friction (~32% longer braking distance)
+    const wetBrakeFactor = this.isWetRail ? 0.68 : 1.0;
+    const rawBrakeN =
+      this.brakePressure * cfg.maxServiceBrakeN +
+      emergNorm * (cfg.emergencyBrakeN - cfg.maxServiceBrakeN);
+    const brakeForce = rawBrakeN * wetBrakeFactor;
 
     const drivePlusSlope = tractiveForce + slopeForce;
     const resistingMag = rollingRes + aeroDrag + brakeForce;
 
     if (this.speedMs <= 0.005) {
-      const netForward = drivePlusSlope - (brakeForce + MASS_KG * GRAVITY * 0.0028);
+      const breakawayRes = massKg * GRAVITY * (cfg.rollingBase * 2.1);
+      const netForward = drivePlusSlope - (brakeForce + breakawayRes);
       if (netForward > 0 && this.outcome === 'running') {
-        this.speedMs += (netForward / MASS_KG) * dt;
+        this.speedMs += (netForward / massKg) * dt;
       } else {
         this.speedMs = 0;
       }
     } else {
       const netForce = drivePlusSlope - resistingMag;
-      this.speedMs = Math.max(0, this.speedMs + (netForce / MASS_KG) * dt);
+      this.speedMs = Math.max(0, this.speedMs + (netForce / massKg) * dt);
+    }
+
+    const accelMs2 = (this.speedMs - prevSpeedMs) / Math.max(dt, 0.001);
+    this.lastAccelMs2 = this.lastAccelMs2 * 0.72 + accelMs2 * 0.28;
+
+    let couplerSlackJerkTriggered = false;
+    if (prevSpeedMs <= 0.02 && this.speedMs > 0.02 && this.carCount > 0) {
+      const slackMult = Math.min(1.3, 0.35 + cfg.staticLoadFrac * 0.95);
+      this.slackImpulseTimer = 0.42;
+      this.pitchVel += 0.08 * slackMult;
+      this.bounceVel -= 0.085 * slackMult;
+      couplerSlackJerkTriggered = true;
+    }
+    if (this.slackImpulseTimer > 0) {
+      this.slackImpulseTimer = Math.max(0, this.slackImpulseTimer - dt);
+    }
+    if (prevSpeedMs > 0.14 && this.speedMs === 0) {
+      this.pitchVel -= 0.2 * Math.min(1.4, 0.55 + this.brakePressure);
+      this.bounceVel += 0.06;
     }
 
     const maxMs = MAX_ROUTE_SPEED_KMH / 3.6;
@@ -550,31 +769,41 @@ export class TrainPhysics {
     const updatedFrame = this.spline.sampleAt(this.s);
     const speedKmh = this.speedMs * 3.6;
 
-    // 3. Steady 350m Zone Curve Speed Limit, 300m Lookahead & Stage 1 Wheel-Climb Warning
+    // 3. Steady 350m Zone Curve Speed Limit, Lateral Centrifugal Check & 2-Stage Warning / Derailment
     const absKappa = Math.abs(updatedFrame.curvature);
+    const lateralAccelMag = this.speedMs * this.speedMs * absKappa;
     const curveLimitKmh = this.spline.getZoneSpeedLimitKmh(this.s);
-    const isCurveOverspeed = curveLimitKmh < MAX_ROUTE_SPEED_KMH && speedKmh > curveLimitKmh + 1.5;
+    const isCurveOverspeed =
+      (curveLimitKmh < MAX_ROUTE_SPEED_KMH && speedKmh > curveLimitKmh + 1.5) ||
+      (absKappa > 0.0014 && lateralAccelMag > 1.08);
 
-    if (!isCurveOverspeed && curveLimitKmh >= MAX_ROUTE_SPEED_KMH && this.s - this.safeRestoreS > 140) {
-      this.safeRestoreS = Math.max(START_S, this.s - 60);
+    if (
+      (!isCurveOverspeed &&
+        curveLimitKmh >= MAX_ROUTE_SPEED_KMH &&
+        absKappa < 0.0012 &&
+        this.s - this.safeRestoreS > 120) ||
+      this.s - this.safeRestoreS > 460
+    ) {
+      this.safeRestoreS = Math.max(START_S, this.s - 90);
     }
 
     const aheadCurve = this.spline.getAheadCurveInfo(this.s, 300);
 
     let justDerailed = false;
     const severeOverspeed =
-      curveLimitKmh < MAX_ROUTE_SPEED_KMH &&
-      absKappa > 0.0018 &&
-      speedKmh > curveLimitKmh + 18;
+      (curveLimitKmh < MAX_ROUTE_SPEED_KMH &&
+        absKappa > 0.0018 &&
+        speedKmh > curveLimitKmh + 16) ||
+      (absKappa > 0.0017 && lateralAccelMag > 1.58);
 
     if (severeOverspeed && !(this.emergencyBrakeActive && speedKmh < curveLimitKmh + 25)) {
-      const climbRate = speedKmh > curveLimitKmh + 32 ? 1.25 : 1.0;
+      const climbRate = speedKmh > curveLimitKmh + 30 ? 1.3 : 1.0;
       this.derailTimer += dt * climbRate;
       this.derailStage = 1;
       this.derailLateralSign = updatedFrame.curvature >= 0 ? -1 : 1;
 
-      if (this.derailTimer >= 1.2) {
-        // Stage 2 onset: front bogie drops onto ballast
+      if (this.derailTimer >= 1.1) {
+        // Stage 2 onset: detach from spline rails into heavy ballast drag & side tip-over
         this.outcome = 'derailing';
         this.derailStage = 2;
         this.derailStageTime = 0;
@@ -601,11 +830,15 @@ export class TrainPhysics {
       }
     }
 
-    const wheelClimbProgress = Math.min(1, this.derailTimer / 1.2);
+    const wheelClimbProgress = Math.min(1, this.derailTimer / 1.1);
 
-    // 4. Centrifugal Curve Roll, Smooth Stage 1 Wheel-Climb Ramp (base -> 18 deg) & Suspension
-    const lateralAccel = this.speedMs * this.speedMs * updatedFrame.curvature;
-    const baseRoll = Math.max(-0.085, Math.min(0.085, -lateralAccel * 0.032));
+    // 4. Centrifugal Curve Roll, 80+ km/h Hunting Sway, Switch/Joint Thuds & Accel/Brake Pitch
+    const signedLatAccel = this.speedMs * this.speedMs * updatedFrame.curvature;
+    const overspeedTiltBoost = isCurveOverspeed ? 1.42 : 1.0;
+    const baseRoll = Math.max(
+      -0.115,
+      Math.min(0.115, -signedLatAccel * 0.036 * overspeedTiltBoost)
+    );
     const smoothClimb =
       wheelClimbProgress * wheelClimbProgress * (3 - 2 * wheelClimbProgress);
     const climbTarget = this.derailLateralSign * 0.314;
@@ -619,6 +852,7 @@ export class TrainPhysics {
     this.rollRad += this.rollVel * dt;
 
     let railJointTriggered = false;
+    let switchThudTriggered = false;
     const jointIndex = Math.floor(this.s / 13);
     if (jointIndex !== this.lastJointIndex && this.speedMs > 1.2) {
       this.lastJointIndex = jointIndex;
@@ -627,12 +861,37 @@ export class TrainPhysics {
       this.bounceVel -= (0.14 + Math.random() * 0.06) * intensity;
       this.swayVel +=
         ((jointIndex % 2 === 0 ? 1 : -1) * 0.09 + (Math.random() - 0.5) * 0.04) * intensity;
-      this.pitchVel -= 0.014 * intensity;
+      this.pitchVel -= 0.015 * intensity;
+    }
+
+    // Track switch / level-crossing girder thud (~280m intervals)
+    const switchIndex = Math.floor(this.s / 280);
+    if (switchIndex !== this.lastSwitchIndex && this.speedMs > 2.5) {
+      this.lastSwitchIndex = switchIndex;
+      switchThudTriggered = true;
+      const intensity = Math.min(1.2, 0.35 + this.speedMs / 26);
+      this.bounceVel -= 0.24 * intensity;
+      this.swayVel += (switchIndex % 2 === 0 ? 1 : -1) * 0.16 * intensity;
+      this.pitchVel -= 0.022 * intensity;
     }
 
     if (this.speedMs > 2) {
       const rumble = Math.sin(this.s * 1.9) * 0.025 * Math.min(1, this.speedMs / 25);
       this.bounceVel += rumble * dt * 14;
+    }
+
+    // Bogie lateral hunting sway above 80 km/h
+    if (speedKmh >= 78 && this.derailStage === 0) {
+      const huntFactor = Math.min(1, (speedKmh - 78) / 42);
+      const huntWave = Math.sin(this.simTime * 8.4 + this.s * 0.21);
+      this.swayVel += huntWave * 0.58 * huntFactor * dt;
+      this.rollVel += Math.cos(this.simTime * 8.4 + this.s * 0.21) * 0.09 * huntFactor * dt;
+    }
+
+    // Cab shudder in Curve Overspeed Warning Zone (even before Stage 2 derail)
+    if (isCurveOverspeed && speedKmh > 12 && this.derailStage === 0) {
+      this.swayVel += Math.sin(this.simTime * 28) * 0.22 * dt;
+      this.bounceVel += Math.cos(this.simTime * 23) * 0.12 * dt;
     }
 
     if (this.derailStage === 1) {
@@ -649,8 +908,9 @@ export class TrainPhysics {
     this.swayX += this.swayVel * dt;
 
     const targetPitch =
-      (this.emergencyBrakeActive ? 0.012 : this.brakePressure * 0.005) - this.engineLoad * 0.004;
-    this.pitchVel += ((targetPitch - this.pitchRad) * 34 - this.pitchVel * 8.5) * dt;
+      Math.max(-0.016, Math.min(0.02, -this.lastAccelMs2 * 0.014)) +
+      (this.emergencyBrakeActive ? 0.01 : this.brakePressure * 0.006);
+    this.pitchVel += ((targetPitch - this.pitchRad) * 34 - this.pitchVel * 8.0) * dt;
     this.pitchRad += this.pitchVel * dt;
 
     // 5. Scoring & Signal Compliance
@@ -753,9 +1013,16 @@ export class TrainPhysics {
       speedKmh,
       throttleNotch: this.throttleNotch,
       engineLoad: this.engineLoad,
+      carCount: this.carCount,
+      carType: this.carType,
+      loadTonnes: cfg.tonnes,
+      staticLoadFrac: cfg.staticLoadFrac,
       serviceBrakeHeld: this.serviceBrakeHeld,
       emergencyBrakeActive: this.emergencyBrakeActive,
       brakePressure: this.brakePressure,
+      brakePipeBar: this.brakePipeBar,
+      airReleaseIntensity: this.airReleaseIntensity,
+      sanderActive: this.sanderHeld,
       isWetRail: this.isWetRail,
       isWheelSlip,
       slopePercent: updatedFrame.slope * 100,
@@ -766,7 +1033,9 @@ export class TrainPhysics {
       isCurveOverspeed,
       emitSparks,
       railJointTriggered,
-      sleeperThudTriggered: false,
+      sleeperThudTriggered: switchThudTriggered,
+      couplerSlackJerkTriggered,
+      justTriggeredEBrake,
       justDerailed,
       derailStage: this.derailStage,
       wheelClimbProgress,

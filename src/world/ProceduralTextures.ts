@@ -8,6 +8,12 @@ function makeCanvas(width: number, height: number): [HTMLCanvasElement, CanvasRe
   return [canvas, ctx];
 }
 
+let configuredAnisotropy = 4;
+
+export function setTextureAnisotropy(maxSupported: number): void {
+  configuredAnisotropy = Math.max(1, Math.min(4, Math.floor(maxSupported || 1)));
+}
+
 function finalizeTexture(
   canvas: HTMLCanvasElement,
   repeatX = 1,
@@ -19,24 +25,40 @@ function finalizeTexture(
   tex.wrapT = THREE.RepeatWrapping;
   tex.repeat.set(repeatX, repeatY);
   tex.colorSpace = srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace;
-  tex.anisotropy = 4;
+  tex.generateMipmaps = true;
+  tex.minFilter = THREE.LinearMipmapLinearFilter;
+  tex.magFilter = THREE.LinearFilter;
+  tex.anisotropy = configuredAnisotropy;
   tex.needsUpdate = true;
   return tex;
 }
 
-export function createBallastTexture(): THREE.CanvasTexture {
-  const [canvas, ctx] = makeCanvas(512, 512);
-  ctx.fillStyle = '#68635b';
-  ctx.fillRect(0, 0, 512, 512);
+export interface SurfacePBRSet {
+  map: THREE.CanvasTexture;
+  bumpMap: THREE.CanvasTexture;
+  roughnessMap: THREE.CanvasTexture;
+}
 
-  const centerGrad = ctx.createLinearGradient(0, 0, 512, 0);
-  centerGrad.addColorStop(0, 'rgba(38, 35, 30, 0.22)');
+export function createBallastPBRTextures(): SurfacePBRSet {
+  const [cCanvas, cCtx] = makeCanvas(512, 512);
+  const [bCanvas, bCtx] = makeCanvas(512, 512);
+  const [rCanvas, rCtx] = makeCanvas(512, 512);
+
+  cCtx.fillStyle = '#625d55';
+  cCtx.fillRect(0, 0, 512, 512);
+  bCtx.fillStyle = '#505050';
+  bCtx.fillRect(0, 0, 512, 512);
+  rCtx.fillStyle = '#dcdcdc';
+  rCtx.fillRect(0, 0, 512, 512);
+
+  const centerGrad = cCtx.createLinearGradient(0, 0, 512, 0);
+  centerGrad.addColorStop(0, 'rgba(36, 33, 29, 0.25)');
   centerGrad.addColorStop(0.25, 'rgba(90, 84, 75, 0)');
-  centerGrad.addColorStop(0.5, 'rgba(72, 50, 34, 0.25)');
+  centerGrad.addColorStop(0.5, 'rgba(68, 48, 32, 0.28)');
   centerGrad.addColorStop(0.75, 'rgba(90, 84, 75, 0)');
-  centerGrad.addColorStop(1, 'rgba(38, 35, 30, 0.22)');
-  ctx.fillStyle = centerGrad;
-  ctx.fillRect(0, 0, 512, 512);
+  centerGrad.addColorStop(1, 'rgba(36, 33, 29, 0.25)');
+  cCtx.fillStyle = centerGrad;
+  cCtx.fillRect(0, 0, 512, 512);
 
   let seed = 1337;
   const rand = () => {
@@ -44,27 +66,72 @@ export function createBallastTexture(): THREE.CanvasTexture {
     return (seed - 1) / 2147483646;
   };
 
-  const tones = ['#7d776f', '#5b564f', '#928c82', '#4a4640', '#736a60', '#a39c90'];
-  for (let i = 0; i < 6500; i++) {
+  const tones = ['#7d776f', '#5b564f', '#928c82', '#47433d', '#736a60', '#a39c90'];
+  for (let i = 0; i < 6800; i++) {
     const x = rand() * 512;
     const y = rand() * 512;
     const w = 3 + rand() * 7;
     const h = 2 + rand() * 5;
-    ctx.save();
-    ctx.translate(x, y);
-    ctx.rotate(rand() * Math.PI);
-    ctx.fillStyle = tones[Math.floor(rand() * tones.length)];
-    ctx.fillRect(-w * 0.5, -h * 0.5, w, h);
-    ctx.restore();
+    const ang = rand() * Math.PI;
+    const toneIdx = Math.floor(rand() * tones.length);
+    const bumpShade = Math.floor(95 + rand() * 145);
+    const roughShade = Math.floor(185 + rand() * 65);
+
+    cCtx.save();
+    cCtx.translate(x, y);
+    cCtx.rotate(ang);
+    cCtx.fillStyle = tones[toneIdx];
+    cCtx.fillRect(-w * 0.5, -h * 0.5, w, h);
+    cCtx.restore();
+
+    bCtx.save();
+    bCtx.translate(x, y);
+    bCtx.rotate(ang);
+    bCtx.fillStyle = `rgb(${bumpShade}, ${bumpShade}, ${bumpShade})`;
+    bCtx.fillRect(-w * 0.5, -h * 0.5, w, h);
+    bCtx.restore();
+
+    rCtx.fillStyle = `rgb(${roughShade}, ${roughShade}, ${roughShade})`;
+    rCtx.fillRect(x, y, w * 0.8, h * 0.8);
   }
 
-  return finalizeTexture(canvas, 1, 1, true);
+  return {
+    map: finalizeTexture(cCanvas, 1, 1, true),
+    bumpMap: finalizeTexture(bCanvas, 1, 1, false),
+    roughnessMap: finalizeTexture(rCanvas, 1, 1, false),
+  };
 }
 
-export function createConcreteTexture(): THREE.CanvasTexture {
-  const [canvas, ctx] = makeCanvas(256, 256);
-  ctx.fillStyle = '#aba69d';
-  ctx.fillRect(0, 0, 256, 256);
+export function createBallastTexture(): THREE.CanvasTexture {
+  return createBallastPBRTextures().map;
+}
+
+export function createSleeperPBRTextures(): SurfacePBRSet {
+  const [cCanvas, cCtx] = makeCanvas(256, 256);
+  const [bCanvas, bCtx] = makeCanvas(256, 256);
+  const [rCanvas, rCtx] = makeCanvas(256, 256);
+
+  cCtx.fillStyle = '#aea89e';
+  cCtx.fillRect(0, 0, 256, 256);
+  bCtx.fillStyle = '#888888';
+  bCtx.fillRect(0, 0, 256, 256);
+  rCtx.fillStyle = '#cecece';
+  rCtx.fillRect(0, 0, 256, 256);
+
+  // Subtle weathered rust/oil staining near rail seat bands
+  for (const sx of [58, 198]) {
+    const g = cCtx.createRadialGradient(sx, 128, 4, sx, 128, 44);
+    g.addColorStop(0, 'rgba(92, 62, 42, 0.28)');
+    g.addColorStop(1, 'rgba(92, 62, 42, 0)');
+    cCtx.fillStyle = g;
+    cCtx.fillRect(0, 0, 256, 256);
+
+    const rg = rCtx.createRadialGradient(sx, 128, 4, sx, 128, 44);
+    rg.addColorStop(0, 'rgba(130, 130, 130, 0.5)');
+    rg.addColorStop(1, 'rgba(130, 130, 130, 0)');
+    rCtx.fillStyle = rg;
+    rCtx.fillRect(0, 0, 256, 256);
+  }
 
   let seed = 4242;
   const rand = () => {
@@ -72,36 +139,56 @@ export function createConcreteTexture(): THREE.CanvasTexture {
     return (seed - 1) / 2147483646;
   };
 
-  for (let i = 0; i < 2400; i++) {
+  for (let i = 0; i < 2800; i++) {
     const x = rand() * 256;
     const y = rand() * 256;
-    const r = 1 + rand() * 2.5;
-    const v = Math.floor(138 + rand() * 45);
-    ctx.fillStyle = `rgba(${v}, ${v - 2}, ${v - 6}, 0.35)`;
-    ctx.fillRect(x, y, r, r);
+    const r = 1 + rand() * 2.6;
+    const v = Math.floor(132 + rand() * 52);
+    cCtx.fillStyle = `rgba(${v}, ${v - 3}, ${v - 7}, 0.36)`;
+    cCtx.fillRect(x, y, r, r);
+
+    const bv = Math.floor(105 + rand() * 70);
+    bCtx.fillStyle = `rgba(${bv}, ${bv}, ${bv}, 0.45)`;
+    bCtx.fillRect(x, y, r, r);
   }
 
-  ctx.strokeStyle = 'rgba(65, 62, 58, 0.22)';
-  ctx.lineWidth = 2;
+  cCtx.strokeStyle = 'rgba(65, 62, 58, 0.22)';
+  cCtx.lineWidth = 2;
+  bCtx.strokeStyle = '#5c5c5c';
+  bCtx.lineWidth = 2;
   for (let y = 0; y < 256; y += 64) {
-    ctx.beginPath();
-    ctx.moveTo(0, y);
-    ctx.lineTo(256, y);
-    ctx.stroke();
+    cCtx.beginPath();
+    cCtx.moveTo(0, y);
+    cCtx.lineTo(256, y);
+    cCtx.stroke();
+
+    bCtx.beginPath();
+    bCtx.moveTo(0, y);
+    bCtx.lineTo(256, y);
+    bCtx.stroke();
   }
 
-  return finalizeTexture(canvas, 1, 1, true);
+  return {
+    map: finalizeTexture(cCanvas, 1, 1, true),
+    bumpMap: finalizeTexture(bCanvas, 1, 1, false),
+    roughnessMap: finalizeTexture(rCanvas, 1, 1, false),
+  };
+}
+
+export function createConcreteTexture(): THREE.CanvasTexture {
+  return createSleeperPBRTextures().map;
 }
 
 /**
- * Organic Indian countryside procedural texture (seamless 1024x1024):
- * Irregular multi-scale Voronoi-jittered farm plots (paddy green, golden harvest,
- * grassland, tilled alluvial soil) with soft grassy bunds and subtle soil/grass grain
- * (zero artificial checkerboard grid).
+ * Multi-scale Indian countryside procedural PBR textures (Color + Bump + Roughness):
+ * Irregular Voronoi farm plots blending lush paddy green, golden harvest fields,
+ * dry brown earth, and dusty gravel patches (zero artificial checkerboard grid).
  */
-export function createTerrainTexture(): THREE.CanvasTexture {
+export function createTerrainPBRTextures(): SurfacePBRSet {
   const size = 1024;
-  const [canvas, ctx] = makeCanvas(size, size);
+  const [cCanvas, cCtx] = makeCanvas(size, size);
+  const [bCanvas, bCtx] = makeCanvas(size, size);
+  const [rCanvas, rCtx] = makeCanvas(size, size);
 
   let seed = 9001;
   const rand = () => {
@@ -109,20 +196,19 @@ export function createTerrainTexture(): THREE.CanvasTexture {
     return (seed - 1) / 2147483646;
   };
 
-  // Generate 22 seamless wrapped field centers
   const fieldColors: Array<[number, number, number]> = [
-    [76, 128, 52],   // lush paddy green
-    [92, 142, 58],   // bright crop green
-    [66, 108, 44],   // deep neem meadow
-    [168, 152, 68],  // wheat harvest
-    [194, 166, 56],  // golden mustard
-    [114, 134, 66],  // olive pasture
-    [122, 102, 72],  // warm soil fallow
-    [82, 122, 58],   // grassy turf
+    [74, 122, 48],   // paddy green
+    [94, 138, 56],   // crop foliage
+    [68, 102, 46],   // deep grass
+    [164, 142, 72],  // golden wheat harvest
+    [182, 154, 62],  // mustard patch
+    [126, 114, 72],  // dry pasture
+    [128, 102, 70],  // dry Indian alluvial soil
+    [108, 104, 86],  // gravelly fallow patch
   ];
 
   const seeds: Array<{ x: number; y: number; col: [number, number, number]; angle: number }> = [];
-  for (let i = 0; i < 22; i++) {
+  for (let i = 0; i < 24; i++) {
     seeds.push({
       x: rand() * size,
       y: rand() * size,
@@ -131,22 +217,24 @@ export function createTerrainTexture(): THREE.CanvasTexture {
     });
   }
 
-  // Render at 256x256 pixel grid and upscale smoothly for fast seamless organic fields
   const lowSize = 256;
-  const [lowCanvas, lowCtx] = makeCanvas(lowSize, lowSize);
-  const img = lowCtx.createImageData(lowSize, lowSize);
-  const data = img.data;
+  const [lowC, lowCCtx] = makeCanvas(lowSize, lowSize);
+  const [lowB, lowBCtx] = makeCanvas(lowSize, lowSize);
+  const [lowR, lowRCtx] = makeCanvas(lowSize, lowSize);
+
+  const imgC = lowCCtx.createImageData(lowSize, lowSize);
+  const imgB = lowBCtx.createImageData(lowSize, lowSize);
+  const imgR = lowRCtx.createImageData(lowSize, lowSize);
   const scale = size / lowSize;
 
   for (let py = 0; py < lowSize; py++) {
     const wy = py * scale;
     for (let px = 0; px < lowSize; px++) {
       const wx = px * scale;
-      // Domain warp so field borders curve gently and naturally
       const warpX =
-        wx + Math.sin(wy * 0.018) * 18 + Math.cos((wx + wy) * 0.011) * 12;
+        wx + Math.sin(wy * 0.017) * 20 + Math.cos((wx + wy) * 0.012) * 14;
       const warpY =
-        wy + Math.cos(wx * 0.018) * 18 + Math.sin((wx - wy) * 0.011) * 12;
+        wy + Math.cos(wx * 0.017) * 20 + Math.sin((wx - wy) * 0.012) * 14;
 
       let d1 = 1e9;
       let d2 = 1e9;
@@ -169,49 +257,94 @@ export function createTerrainTexture(): THREE.CanvasTexture {
 
       const field = seeds[bestIdx];
       const edgeDist = d2 - d1;
-      // Soft grassy bund transition along field borders
-      const bundBlend = edgeDist < 18 ? 1 - edgeDist / 18 : 0;
+      const bundBlend = edgeDist < 19 ? 1 - edgeDist / 19 : 0;
 
-      // Subtle plow stripe & organic noise modulation inside each field
-      const rotProj =
-        wx * Math.cos(field.angle) + wy * Math.sin(field.angle);
-      const stripe = Math.sin(rotProj * 0.24) * 5;
-      const noise = (Math.sin(wx * 0.09 + wy * 0.07) + Math.cos(wx * 0.14 - wy * 0.11)) * 4;
+      const rotProj = wx * Math.cos(field.angle) + wy * Math.sin(field.angle);
+      const furrow = Math.sin(rotProj * 0.25) * 6;
+      const fbm =
+        (Math.sin(wx * 0.06 + wy * 0.05) +
+          0.5 * Math.cos(wx * 0.13 - wy * 0.11) +
+          0.25 * Math.sin(wx * 0.23 + wy * 0.19)) *
+        5;
 
-      let r = field.col[0] + stripe + noise;
-      let g = field.col[1] + stripe + noise;
-      let b = field.col[2] + stripe * 0.6 + noise * 0.6;
+      let r = field.col[0] + furrow + fbm;
+      let g = field.col[1] + furrow + fbm;
+      let b = field.col[2] + furrow * 0.6 + fbm * 0.6;
 
-      // Blend toward soft grassy earth bund at field perimeter
-      r = r * (1 - bundBlend * 0.55) + 98 * (bundBlend * 0.55);
-      g = g * (1 - bundBlend * 0.55) + 114 * (bundBlend * 0.55);
-      b = b * (1 - bundBlend * 0.55) + 64 * (bundBlend * 0.55);
+      // Blend dry earthy/grassy soil bund at plot boundaries
+      r = r * (1 - bundBlend * 0.58) + 110 * (bundBlend * 0.58);
+      g = g * (1 - bundBlend * 0.58) + 106 * (bundBlend * 0.58);
+      b = b * (1 - bundBlend * 0.58) + 70 * (bundBlend * 0.58);
 
       const idx = (py * lowSize + px) * 4;
-      data[idx] = Math.max(0, Math.min(255, r));
-      data[idx + 1] = Math.max(0, Math.min(255, g));
-      data[idx + 2] = Math.max(0, Math.min(255, b));
-      data[idx + 3] = 255;
+      imgC.data[idx] = Math.max(0, Math.min(255, r));
+      imgC.data[idx + 1] = Math.max(0, Math.min(255, g));
+      imgC.data[idx + 2] = Math.max(0, Math.min(255, b));
+      imgC.data[idx + 3] = 255;
+
+      const bumpVal = Math.max(
+        0,
+        Math.min(255, 128 + furrow * 4.5 + fbm * 3.0 + bundBlend * 22)
+      );
+      imgB.data[idx] = bumpVal;
+      imgB.data[idx + 1] = bumpVal;
+      imgB.data[idx + 2] = bumpVal;
+      imgB.data[idx + 3] = 255;
+
+      // Dry soil slightly rougher (240), damp green paddy slightly less rough (195)
+      const isDry = field.col[0] > field.col[1];
+      const roughVal = Math.max(
+        175,
+        Math.min(252, (isDry ? 238 : 204) + fbm * 1.6)
+      );
+      imgR.data[idx] = roughVal;
+      imgR.data[idx + 1] = roughVal;
+      imgR.data[idx + 2] = roughVal;
+      imgR.data[idx + 3] = 255;
     }
   }
 
-  lowCtx.putImageData(img, 0, 0);
-  ctx.imageSmoothingEnabled = true;
-  ctx.drawImage(lowCanvas, 0, 0, size, size);
+  lowCCtx.putImageData(imgC, 0, 0);
+  lowBCtx.putImageData(imgB, 0, 0);
+  lowRCtx.putImageData(imgR, 0, 0);
 
-  // Subtle organic wild grass / soil texture speckles across the full 1024x1024 canvas
-  for (let i = 0; i < 4200; i++) {
+  cCtx.imageSmoothingEnabled = true;
+  cCtx.drawImage(lowC, 0, 0, size, size);
+  bCtx.imageSmoothingEnabled = true;
+  bCtx.drawImage(lowB, 0, 0, size, size);
+  rCtx.imageSmoothingEnabled = true;
+  rCtx.drawImage(lowR, 0, 0, size, size);
+
+  // Fine organic gravel/grass/soil speckles across all 3 PBR maps
+  for (let i = 0; i < 4600; i++) {
     const x = rand() * size;
     const y = rand() * size;
     const rad = 2 + rand() * 8;
-    ctx.fillStyle =
-      rand() > 0.4 ? 'rgba(84, 126, 52, 0.14)' : 'rgba(182, 160, 74, 0.12)';
-    ctx.beginPath();
-    ctx.arc(x, y, rad, 0, Math.PI * 2);
-    ctx.fill();
+    const soilPick = rand();
+    cCtx.fillStyle =
+      soilPick > 0.55
+        ? 'rgba(84, 124, 50, 0.14)'
+        : soilPick > 0.2
+          ? 'rgba(176, 152, 74, 0.12)'
+          : 'rgba(116, 94, 68, 0.15)';
+    cCtx.beginPath();
+    cCtx.arc(x, y, rad, 0, Math.PI * 2);
+    cCtx.fill();
+
+    const bShade = Math.floor(105 + rand() * 60);
+    bCtx.fillStyle = `rgba(${bShade}, ${bShade}, ${bShade}, 0.22)`;
+    bCtx.fillRect(x, y, rad * 0.7, rad * 0.7);
   }
 
-  return finalizeTexture(canvas, 1, 1, true);
+  return {
+    map: finalizeTexture(cCanvas, 1, 1, true),
+    bumpMap: finalizeTexture(bCanvas, 1, 1, false),
+    roughnessMap: finalizeTexture(rCanvas, 1, 1, false),
+  };
+}
+
+export function createTerrainTexture(): THREE.CanvasTexture {
+  return createTerrainPBRTextures().map;
 }
 
 export function createChevronTexture(): THREE.CanvasTexture {

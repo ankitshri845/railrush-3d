@@ -11,6 +11,11 @@ import {
   LOCO_PALETTES,
   LocoId,
 } from '../world/ProceduralTextures';
+import {
+  attachLocoBogieSuspension,
+  BogieSuspensionRig,
+  updateBogieSuspensionRig,
+} from './BogieSuspension';
 
 export const WHEEL_RADIUS = 0.546;
 export const BOGIE_PIVOT_OFFSET = 6.15;
@@ -45,6 +50,7 @@ export class WDP4D {
   public isElectric = false;
 
   private readonly axles: THREE.Group[] = [];
+  private readonly suspensionRig: BogieSuspensionRig = { springs: [], dampers: [] };
   private readonly coolingFans: THREE.Group[] = [];
   private readonly exhaustOrigin = new THREE.Vector3(0, 4.18, 0.9);
   private readonly exhaustWorldPos = new THREE.Vector3();
@@ -244,9 +250,9 @@ export class WDP4D {
       this.headlightConeMats.push(coneMat);
     }
 
-    // Co-Co Bogies
-    this.buildCoCoBogie(this.frontBogie, bogieSteelMat, wheelSteelMat, chassisMat);
-    this.buildCoCoBogie(this.rearBogie, bogieSteelMat, wheelSteelMat, chassisMat);
+    // Co-Co Bogies with 3D helical primary/secondary springs & dampers
+    this.buildCoCoBogie(this.frontBogie, bogieSteelMat, wheelSteelMat, chassisMat, chromeMat, 1);
+    this.buildCoCoBogie(this.rearBogie, bogieSteelMat, wheelSteelMat, chassisMat, chromeMat, -1);
     this.frontBogie.position.set(0, 0, BOGIE_PIVOT_OFFSET);
     this.rearBogie.position.set(0, 0, -BOGIE_PIVOT_OFFSET);
     this.root.add(this.frontBogie, this.rearBogie);
@@ -1069,7 +1075,9 @@ export class WDP4D {
     bogieGroup: THREE.Group,
     frameMat: THREE.Material,
     wheelMat: THREE.Material,
-    darkMat: THREE.Material
+    darkMat: THREE.Material,
+    chromeMat: THREE.Material,
+    bogieZSign: number
   ): void {
     // Side cast-steel bogie frames
     const sideFrameGeo = new THREE.BoxGeometry(0.24, 0.46, 4.95);
@@ -1088,7 +1096,7 @@ export class WDP4D {
     bolster.position.set(0, 0.88, 0);
     bogieGroup.add(bolster);
 
-    // 3 Axles (Co-Co) + 6 steel flanged wheels + coil springs + axle boxes
+    // 3 Axles (Co-Co) + 6 steel flanged wheels
     const axleZOffsets = [-1.92, 0, 1.92];
     const shaftGeo = new THREE.CylinderGeometry(0.09, 0.09, 1.85, 8);
     shaftGeo.rotateZ(Math.PI / 2);
@@ -1103,9 +1111,6 @@ export class WDP4D {
       18
     );
     flangeGeo.rotateZ(Math.PI / 2);
-
-    const springGeo = new THREE.CylinderGeometry(0.11, 0.11, 0.3, 8);
-    const axleBoxGeo = new THREE.BoxGeometry(0.32, 0.3, 0.34);
 
     for (const az of axleZOffsets) {
       const axle = new THREE.Group();
@@ -1126,18 +1131,17 @@ export class WDP4D {
 
       bogieGroup.add(axle);
       this.axles.push(axle);
-
-      // Axle boxes & primary coil springs on outside of bogie frame
-      for (const sx of [-1.08, 1.08]) {
-        const box = new THREE.Mesh(axleBoxGeo, darkMat);
-        box.position.set(sx, WHEEL_RADIUS, az);
-        bogieGroup.add(box);
-
-        const spring = new THREE.Mesh(springGeo, frameMat);
-        spring.position.set(sx, WHEEL_RADIUS + 0.28, az);
-        bogieGroup.add(spring);
-      }
     }
+
+    // Attach 3D working helical axle-box springs, bolster coils, and hydraulic shock dampers
+    attachLocoBogieSuspension(
+      bogieGroup,
+      bogieZSign,
+      WHEEL_RADIUS,
+      darkMat,
+      chromeMat,
+      this.suspensionRig
+    );
   }
 
   public updateVisuals(
@@ -1154,10 +1158,20 @@ export class WDP4D {
     pitchRad: number,
     emitSparks: boolean,
     emitBallastDust = false,
-    sparkMultiplier = 1
+    sparkMultiplier = 1,
+    staticLoadFrac = 0
   ): void {
-    this.bodyGroup.position.set(swayX, bounceY, 0);
+    const loadSag = Math.max(0, Math.min(1, staticLoadFrac)) * 0.032;
+    this.bodyGroup.position.set(swayX, bounceY - loadSag, 0);
     this.bodyGroup.rotation.set(pitchRad, 0, rollRad);
+
+    updateBogieSuspensionRig(
+      this.suspensionRig,
+      bounceY,
+      pitchRad,
+      rollRad,
+      staticLoadFrac
+    );
 
     this.wheelAngle += (wheelSpinMs / WHEEL_RADIUS) * dt;
     for (let i = 0; i < this.axles.length; i++) {
@@ -1246,7 +1260,9 @@ export class WDP4D {
 
       this.tmpFwd.set(0, 0, 1).applyQuaternion(this.root.quaternion).normalize();
 
-      const rate = 12 + notch * 8.5;
+      // Light wispy idle/N0-2 -> thick billowing dark charcoal plume under N5-8 power
+      const notchNorm = notch / 8;
+      const rate = notch <= 2 ? 7 + notch * 3.0 : 14 + Math.pow(notch - 1.5, 1.32) * 5.2;
       this.smokeAccum += dt * rate;
 
       while (this.smokeAccum >= 1) {
@@ -1255,26 +1271,30 @@ export class WDP4D {
         if (p) {
           p.active = true;
           p.age = 0;
-          p.maxAge = 1.15 + Math.random() * 0.75 + notch * 0.09;
-          p.baseScale = 0.24 + notch * 0.048;
+          p.maxAge = (notch <= 2 ? 0.95 : 1.25) + Math.random() * 0.7 + notch * 0.1;
+          p.baseScale = (notch <= 2 ? 0.19 : 0.25) + notch * 0.048;
           p.mesh.visible = true;
           p.mesh.position.copy(this.exhaustWorldPos);
           p.mesh.position.x += (Math.random() - 0.5) * 0.1;
           p.mesh.position.z += (Math.random() - 0.5) * 0.1;
 
-          const upBoost = 1.85 + notch * 0.42;
+          const upBoost = 1.65 + notch * 0.45;
           p.vel
             .copy(this.tmpFwd)
             .multiplyScalar(speedMs * 0.34)
             .add(
               new THREE.Vector3(
-                (Math.random() - 0.5) * 0.45,
-                upBoost + Math.random() * 0.4,
-                (Math.random() - 0.5) * 0.45
+                (Math.random() - 0.5) * (0.35 + notchNorm * 0.35),
+                upBoost + Math.random() * 0.45,
+                (Math.random() - 0.5) * (0.35 + notchNorm * 0.35)
               )
             );
 
-          const shade = Math.max(0.24, 0.52 - notch * 0.032);
+          // Idle/N0-2 light wispy grey (0.68..0.58) -> N5-8 heavy dark soot (0.28..0.15)
+          const shade =
+            notch <= 2
+              ? 0.68 - notch * 0.045
+              : Math.max(0.15, 0.56 - (notch - 2) * 0.068);
           p.mesh.material.color.setRGB(shade, shade, shade * 1.03);
         }
       }
@@ -1293,23 +1313,31 @@ export class WDP4D {
 
       const t = p.age / p.maxAge;
       p.mesh.position.addScaledVector(p.vel, dt);
-      // Ambient air drag slows horizontal exhaust momentum smoothly
-      const drag = Math.max(0, 1 - 1.9 * dt);
+      const drag = Math.max(0, 1 - 1.85 * dt);
       p.vel.x *= drag;
       p.vel.z *= drag;
-      p.vel.y *= Math.max(0, 1 - 0.55 * dt);
+      p.vel.y *= Math.max(0, 1 - 0.52 * dt);
 
-      const scale = p.baseScale * (1 + t * 3.8);
+      const scale = p.baseScale * (1 + t * (notch <= 2 ? 3.2 : 4.2));
       p.mesh.scale.set(scale, scale, 1);
 
-      // Gentle bell-shaped opacity fade (soft layered grey-charcoal stream)
-      const peakAlpha = Math.min(0.46, 0.11 + notch * 0.042);
-      const envelope = Math.sin(Math.pow(t, 0.72) * Math.PI);
+      const peakAlpha =
+        notch <= 2
+          ? 0.09 + notch * 0.03
+          : Math.min(0.56, 0.16 + (notch - 2) * 0.066);
+      const envelope = Math.sin(Math.pow(t, 0.7) * Math.PI);
       p.mesh.material.opacity = peakAlpha * Math.max(0, envelope);
     }
   }
 
   public clearParticles(): void {
+    this.smokeAccum = 0;
+    this.dustAccum = 0;
+    this.sparkAccum = 0;
+    for (const p of this.smokeParticles) {
+      p.active = false;
+      p.mesh.visible = false;
+    }
     for (const p of this.dustParticles) {
       p.active = false;
       p.mesh.visible = false;

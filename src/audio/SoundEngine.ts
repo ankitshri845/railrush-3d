@@ -1,100 +1,393 @@
 import { TrainTelemetry } from '../physics/TrainPhysics';
 
 /**
- * Pure Web Audio API procedural WDP-4D / WAP-7 sound synthesizer (zero external audio files):
- * - All audio routed through a Master DynamicsCompressorNode + Master Gain capped at 0.45 (zero clipping/crackling)
- * - Smooth setTargetAtTime(..., ctx.currentTime, 0.05) on every parameter update (zero pops/clicks)
- * - Clean warm low-pass filtered (< 220 Hz) rhythmic EMD diesel thump/chug (45–95 Hz sub-bass), zero siren/whine
- * - Soft muffled low-mid broad-gauge track clack (140–240 Hz filtered noise thud)
- * - Subtle quiet double-beep overspeed alert once every 2 seconds
- * - Authentic dual-tone air horn, pneumatic brake hiss, Monsoon rain wash, and derailment rumble
+ * Click-free procedural Web Audio API sound engine:
+ * - Zero direct .value assignments during gameplay (every continuous param uses setTargetAtTime(..., 0.06))
+ * - Zero LFO, pulse, square, or sawtooth oscillators on engine idle/traction
+ * - Seamless 4.5-second brown/pink noise loops via overlap-add sinusoidal crossfade
+ * - Clean .stop() and .disconnect() engine graph teardown on loco switches & restarts
+ * - Distinct Electric (WAP-7 transformer blower hum + pure sine IGBT traction whine)
+ *   vs Diesel (WDP-4D non-pulsing 120-250 Hz brown-noise rumble + pure sine sub-bass)
+ * - Strictly suspended/muted in Main Menu & Pause Menu, 0.5s fade-in on play, 0.2s fade-out on exit
+ * - Routed through DynamicsCompressorNode -> Master GainNode (<= 0.7)
  */
 export class SoundEngine {
   private ctx: AudioContext | null = null;
   private compressor: DynamicsCompressorNode | null = null;
   private masterGain: GainNode | null = null;
   private initialized = false;
+  private gameplayActive = false;
+  private pauseSuspendTimer: number | null = null;
+
   public muted = false;
   private volume = 0.78;
   private isElectricLoco = false;
 
-  // Diesel prime mover nodes (strictly low-pass filtered < 220 Hz, warm 45–95 Hz sub-bass chug)
+  // Engine graph nodes tracked cleanly for full stop() + disconnect() teardown on switch/restart
+  private engineStoppables: Array<{ stop: (when?: number) => void }> = [];
+  private engineDisconnects: AudioNode[] = [];
+
+  // Diesel nodes (active when !isElectricLoco)
   private dieselOscA: OscillatorNode | null = null;
-  private dieselOscB: OscillatorNode | null = null;
-  private dieselChugLfo: OscillatorNode | null = null;
-  private dieselChugDepth: GainNode | null = null;
-  private dieselChugAmp: GainNode | null = null;
-  private dieselFilter: BiquadFilterNode | null = null;
-  private dieselGain: GainNode | null = null;
+  private dieselRumbleFilter: BiquadFilterNode | null = null;
+  private dieselRumbleGain: GainNode | null = null;
+  private dieselToneFilter: BiquadFilterNode | null = null;
+  private dieselToneGain: GainNode | null = null;
 
-  // WAP-7 electric traction hum (soft, warm, non-piercing)
-  private electricOscA: OscillatorNode | null = null;
-  private electricOscB: OscillatorNode | null = null;
-  private electricFilter: BiquadFilterNode | null = null;
-  private electricGain: GainNode | null = null;
+  // Electric nodes (active when isElectricLoco)
+  private elecHumOsc: OscillatorNode | null = null;
+  private elecHumGain: GainNode | null = null;
+  private elecBlowerGain: GainNode | null = null;
+  private elecIgbtOscA: OscillatorNode | null = null;
+  private elecIgbtOscB: OscillatorNode | null = null;
+  private elecIgbtFilter: BiquadFilterNode | null = null;
+  private elecIgbtGain: GainNode | null = null;
 
-  // Brake hiss, ballast drag & rain ambiance nodes
-  private noiseBuffer: AudioBuffer | null = null;
+  // Seamless >=4s loop buffers
+  private pinkNoiseBuffer: AudioBuffer | null = null;
+  private brownNoiseBuffer: AudioBuffer | null = null;
+
+  // Persistent rolling/brake/weather/horn buses
+  private rollFilter: BiquadFilterNode | null = null;
+  private rollGain: GainNode | null = null;
+  private rollingMuted = true;
   private brakeHissGain: GainNode | null = null;
+  private brakeSquealGain: GainNode | null = null;
+  private flangeScreechGain: GainNode | null = null;
   private ballastGrindGain: GainNode | null = null;
   private rainGain: GainNode | null = null;
   private isRainActive = false;
 
-  // Dual-tone air horn nodes
-  private hornOscA: OscillatorNode | null = null;
-  private hornOscB: OscillatorNode | null = null;
   private hornGain: GainNode | null = null;
-  private hornHeld = false;
 
-  // Quiet double-beep overspeed timer (fires once every 2.0 seconds)
+  private lastParamUpdateAt = -1;
+  private readonly lastParamTargets = new WeakMap<AudioParam, number>();
   private lastOverspeedBeepAt = -10;
 
   private get effectiveMasterGain(): number {
-    return this.muted ? 0 : Math.min(0.45, this.volume * 0.45);
+    return this.muted ? 0 : Math.min(0.7, this.volume * 0.62);
+  }
+
+  public get isGameplayAudioActive(): boolean {
+    return this.gameplayActive;
+  }
+
+  public getAudioState(): AudioContextState | 'uninitialized' {
+    return this.ctx ? this.ctx.state : 'uninitialized';
+  }
+
+  /**
+   * Smooth exponential parameter scheduling WITHOUT cancelScheduledValues/setValueAtTime jumps
+   * so Chrome/Android WebView never produces sample discontinuity or zipper noise.
+   */
+  private setParamSmooth(
+    param: AudioParam | null,
+    target: number,
+    now: number,
+    tau = 0.06
+  ): void {
+    if (!param) return;
+    const prev = this.lastParamTargets.get(param);
+    if (prev !== undefined && Math.abs(target - prev) <= 0.004) {
+      return;
+    }
+    this.lastParamTargets.set(param, target);
+    param.setTargetAtTime(target, now, tau);
+  }
+
+  private ensureInitialized(): void {
+    if (this.initialized) return;
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return;
+
+    this.ctx = new AudioCtx();
+
+    // Master Compressor -> Master Gain (<= 0.7)
+    this.compressor = this.ctx.createDynamicsCompressor();
+    this.compressor.threshold.setValueAtTime(-16, this.ctx.currentTime);
+    this.compressor.knee.setValueAtTime(18, this.ctx.currentTime);
+    this.compressor.ratio.setValueAtTime(6, this.ctx.currentTime);
+    this.compressor.attack.setValueAtTime(0.005, this.ctx.currentTime);
+    this.compressor.release.setValueAtTime(0.14, this.ctx.currentTime);
+
+    this.masterGain = this.ctx.createGain();
+    this.masterGain.gain.setValueAtTime(0, this.ctx.currentTime);
+    this.lastParamTargets.set(this.masterGain.gain, 0);
+
+    this.compressor.connect(this.masterGain);
+    this.masterGain.connect(this.ctx.destination);
+
+    this.pinkNoiseBuffer = this.createPinkNoiseBuffer(this.ctx);
+    this.brownNoiseBuffer = this.createBrownNoiseBuffer(this.ctx);
+    this.setupTrackBrakeAndHornBuses(this.ctx);
+    this.rebuildEngineGraph();
+
+    this.initialized = true;
+  }
+
+  /**
+   * Stops and disconnects ALL previous engine audio nodes before building a fresh Diesel or Electric graph.
+   */
+  public rebuildEngineGraph(): void {
+    this.clearEngineGraph();
+    if (!this.ctx || !this.compressor || !this.brownNoiseBuffer || !this.pinkNoiseBuffer) return;
+
+    const ctx = this.ctx;
+    const t0 = ctx.currentTime;
+
+    if (this.isElectricLoco) {
+      // Electric Loco (WAP-7): Quiet transformer/blower idle hum + smooth pure-sine IGBT traction whine
+      const blowerSrc = ctx.createBufferSource();
+      blowerSrc.buffer = this.pinkNoiseBuffer;
+      blowerSrc.loop = true;
+
+      const blowerFilter = ctx.createBiquadFilter();
+      blowerFilter.type = 'lowpass';
+      blowerFilter.frequency.setValueAtTime(180, t0);
+      blowerFilter.Q.setValueAtTime(0.55, t0);
+
+      this.elecBlowerGain = ctx.createGain();
+      this.elecBlowerGain.gain.setValueAtTime(0, t0);
+      this.lastParamTargets.set(this.elecBlowerGain.gain, 0);
+
+      blowerSrc.connect(blowerFilter);
+      blowerFilter.connect(this.elecBlowerGain);
+      this.elecBlowerGain.connect(this.compressor);
+      blowerSrc.start(t0);
+
+      // Soft 100 Hz transformer sine hum
+      this.elecHumOsc = ctx.createOscillator();
+      this.elecHumOsc.type = 'sine';
+      this.elecHumOsc.frequency.setValueAtTime(100, t0);
+
+      this.elecHumGain = ctx.createGain();
+      this.elecHumGain.gain.setValueAtTime(0, t0);
+      this.lastParamTargets.set(this.elecHumGain.gain, 0);
+
+      this.elecHumOsc.connect(this.elecHumGain);
+      this.elecHumGain.connect(this.compressor);
+      this.elecHumOsc.start(t0);
+
+      // Smooth pure-sine rising IGBT/GTO traction whine (zero pulsing/chugging)
+      this.elecIgbtFilter = ctx.createBiquadFilter();
+      this.elecIgbtFilter.type = 'lowpass';
+      this.elecIgbtFilter.frequency.setValueAtTime(520, t0);
+      this.elecIgbtFilter.Q.setValueAtTime(0.6, t0);
+
+      this.elecIgbtGain = ctx.createGain();
+      this.elecIgbtGain.gain.setValueAtTime(0, t0);
+      this.lastParamTargets.set(this.elecIgbtGain.gain, 0);
+
+      this.elecIgbtOscA = ctx.createOscillator();
+      this.elecIgbtOscA.type = 'sine';
+      this.elecIgbtOscA.frequency.setValueAtTime(140, t0);
+
+      this.elecIgbtOscB = ctx.createOscillator();
+      this.elecIgbtOscB.type = 'sine';
+      this.elecIgbtOscB.frequency.setValueAtTime(280, t0);
+
+      const igbtSubGain = ctx.createGain();
+      igbtSubGain.gain.setValueAtTime(0.24, t0);
+
+      this.elecIgbtOscA.connect(this.elecIgbtFilter);
+      this.elecIgbtOscB.connect(igbtSubGain);
+      igbtSubGain.connect(this.elecIgbtFilter);
+      this.elecIgbtFilter.connect(this.elecIgbtGain);
+      this.elecIgbtGain.connect(this.compressor);
+
+      this.elecIgbtOscA.start(t0);
+      this.elecIgbtOscB.start(t0);
+
+      this.engineStoppables.push(blowerSrc, this.elecHumOsc, this.elecIgbtOscA, this.elecIgbtOscB);
+      this.engineDisconnects.push(
+        blowerSrc,
+        blowerFilter,
+        this.elecBlowerGain,
+        this.elecHumOsc,
+        this.elecHumGain,
+        this.elecIgbtOscA,
+        this.elecIgbtOscB,
+        igbtSubGain,
+        this.elecIgbtFilter,
+        this.elecIgbtGain
+      );
+    } else {
+      // Diesel Loco (WDP-4D): Deep non-pulsing 120-250 Hz brown-noise rumble + soft sub-bass sine
+      const rumbleSrc = ctx.createBufferSource();
+      rumbleSrc.buffer = this.brownNoiseBuffer;
+      rumbleSrc.loop = true;
+
+      this.dieselRumbleFilter = ctx.createBiquadFilter();
+      this.dieselRumbleFilter.type = 'lowpass';
+      this.dieselRumbleFilter.frequency.setValueAtTime(130, t0);
+      this.dieselRumbleFilter.Q.setValueAtTime(0.55, t0);
+
+      this.dieselRumbleGain = ctx.createGain();
+      this.dieselRumbleGain.gain.setValueAtTime(0, t0);
+      this.lastParamTargets.set(this.dieselRumbleGain.gain, 0);
+
+      rumbleSrc.connect(this.dieselRumbleFilter);
+      this.dieselRumbleFilter.connect(this.dieselRumbleGain);
+      this.dieselRumbleGain.connect(this.compressor);
+      rumbleSrc.start(t0);
+
+      // Soft pure-sine sub-bass prime mover (NO LFO, NO triangle/square/saw)
+      this.dieselToneFilter = ctx.createBiquadFilter();
+      this.dieselToneFilter.type = 'lowpass';
+      this.dieselToneFilter.frequency.setValueAtTime(160, t0);
+      this.dieselToneFilter.Q.setValueAtTime(0.5, t0);
+
+      this.dieselToneGain = ctx.createGain();
+      this.dieselToneGain.gain.setValueAtTime(0, t0);
+      this.lastParamTargets.set(this.dieselToneGain.gain, 0);
+
+      this.dieselOscA = ctx.createOscillator();
+      this.dieselOscA.type = 'sine';
+      this.dieselOscA.frequency.setValueAtTime(54, t0);
+
+      this.dieselOscA.connect(this.dieselToneFilter);
+      this.dieselToneFilter.connect(this.dieselToneGain);
+      this.dieselToneGain.connect(this.compressor);
+      this.dieselOscA.start(t0);
+
+      this.engineStoppables.push(rumbleSrc, this.dieselOscA);
+      this.engineDisconnects.push(
+        rumbleSrc,
+        this.dieselRumbleFilter,
+        this.dieselRumbleGain,
+        this.dieselOscA,
+        this.dieselToneFilter,
+        this.dieselToneGain
+      );
+    }
+  }
+
+  private clearEngineGraph(): void {
+    for (const s of this.engineStoppables) {
+      try {
+        s.stop();
+      } catch {
+        // Ignore already stopped source
+      }
+    }
+    this.engineStoppables = [];
+    for (const n of this.engineDisconnects) {
+      try {
+        n.disconnect();
+      } catch {
+        // Ignore already disconnected node
+      }
+    }
+    this.engineDisconnects = [];
+
+    this.dieselOscA = null;
+    this.dieselRumbleFilter = null;
+    this.dieselRumbleGain = null;
+    this.dieselToneFilter = null;
+    this.dieselToneGain = null;
+
+    this.elecHumOsc = null;
+    this.elecHumGain = null;
+    this.elecBlowerGain = null;
+    this.elecIgbtOscA = null;
+    this.elecIgbtOscB = null;
+    this.elecIgbtFilter = null;
+    this.elecIgbtGain = null;
   }
 
   public unlock(): void {
-    if (!this.initialized) {
-      const AudioCtx =
-        window.AudioContext ||
-        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      if (!AudioCtx) return;
-
-      this.ctx = new AudioCtx();
-
-      // Master DynamicsCompressorNode prevents any clipping or crackling at all speeds/notches
-      this.compressor = this.ctx.createDynamicsCompressor();
-      this.compressor.threshold.value = -18;
-      this.compressor.knee.value = 18;
-      this.compressor.ratio.value = 8;
-      this.compressor.attack.value = 0.004;
-      this.compressor.release.value = 0.14;
-
-      // Master Gain strictly capped at 0.45
-      this.masterGain = this.ctx.createGain();
-      this.masterGain.gain.value = this.effectiveMasterGain;
-
-      this.compressor.connect(this.masterGain);
-      this.masterGain.connect(this.ctx.destination);
-
-      this.noiseBuffer = this.createNoiseBuffer(this.ctx);
-      this.setupDieselEngine(this.ctx);
-      this.setupElectricTraction(this.ctx);
-      this.setupBrakesAndRain(this.ctx);
-      this.setupHorn(this.ctx);
-
-      this.initialized = true;
-    }
-
+    if (!this.gameplayActive) return;
+    this.ensureInitialized();
     if (this.ctx && this.ctx.state === 'suspended') {
-      void this.ctx.resume();
+      void this.ctx.resume().catch(() => {});
     }
+  }
+
+  public enterGameplay(forceFreshGraph = false): void {
+    if (this.pauseSuspendTimer !== null) {
+      window.clearTimeout(this.pauseSuspendTimer);
+      this.pauseSuspendTimer = null;
+    }
+
+    this.ensureInitialized();
+    if (forceFreshGraph && this.initialized) {
+      this.rebuildEngineGraph();
+    }
+
+    this.gameplayActive = true;
+    this.lastParamUpdateAt = -1;
+    this.rollingMuted = true;
+
+    if (!this.ctx) return;
+
+    const fadeIn = () => {
+      if (!this.ctx || !this.gameplayActive) return;
+      const t0 = this.ctx.currentTime;
+      const mTarget = this.effectiveMasterGain;
+
+      if (this.masterGain) {
+        this.lastParamTargets.set(this.masterGain.gain, mTarget);
+        this.masterGain.gain.setTargetAtTime(mTarget, t0, 0.16);
+      }
+
+      if (this.isElectricLoco) {
+        this.setParamSmooth(this.elecBlowerGain?.gain ?? null, 0.045, t0, 0.16);
+        this.setParamSmooth(this.elecHumGain?.gain ?? null, 0.025, t0, 0.16);
+        this.setParamSmooth(this.elecIgbtGain?.gain ?? null, 0, t0, 0.16);
+      } else {
+        this.setParamSmooth(this.dieselRumbleGain?.gain ?? null, 0.16, t0, 0.16);
+        this.setParamSmooth(this.dieselToneGain?.gain ?? null, 0.095, t0, 0.16);
+      }
+      this.setParamSmooth(this.rainGain?.gain ?? null, this.isRainActive ? 0.08 : 0, t0, 0.16);
+    };
+
+    if (this.ctx.state === 'suspended') {
+      void this.ctx.resume().then(fadeIn).catch(() => {});
+    } else {
+      fadeIn();
+    }
+  }
+
+  public exitToMenu(): void {
+    this.gameplayActive = false;
+    this.rollingMuted = true;
+    if (this.pauseSuspendTimer !== null) {
+      window.clearTimeout(this.pauseSuspendTimer);
+      this.pauseSuspendTimer = null;
+    }
+
+    if (!this.initialized || !this.ctx) return;
+    const t0 = this.ctx.currentTime;
+
+    // 0.2s smooth fade-out (~tau 0.06s reaches ~96% zero within 0.2s, zero discontinuity)
+    this.setParamSmooth(this.hornGain?.gain ?? null, 0, t0, 0.03);
+    this.setParamSmooth(this.masterGain?.gain ?? null, 0, t0, 0.055);
+    this.setParamSmooth(this.dieselRumbleGain?.gain ?? null, 0, t0, 0.05);
+    this.setParamSmooth(this.dieselToneGain?.gain ?? null, 0, t0, 0.05);
+    this.setParamSmooth(this.elecBlowerGain?.gain ?? null, 0, t0, 0.05);
+    this.setParamSmooth(this.elecHumGain?.gain ?? null, 0, t0, 0.05);
+    this.setParamSmooth(this.elecIgbtGain?.gain ?? null, 0, t0, 0.05);
+    this.setParamSmooth(this.rollGain?.gain ?? null, 0, t0, 0.05);
+    this.setParamSmooth(this.brakeHissGain?.gain ?? null, 0, t0, 0.05);
+    this.setParamSmooth(this.brakeSquealGain?.gain ?? null, 0, t0, 0.05);
+    this.setParamSmooth(this.flangeScreechGain?.gain ?? null, 0, t0, 0.05);
+    this.setParamSmooth(this.ballastGrindGain?.gain ?? null, 0, t0, 0.05);
+    this.setParamSmooth(this.rainGain?.gain ?? null, 0, t0, 0.05);
+
+    this.pauseSuspendTimer = window.setTimeout(() => {
+      this.pauseSuspendTimer = null;
+      if (!this.gameplayActive && this.ctx && this.ctx.state === 'running') {
+        void this.ctx.suspend().catch(() => {});
+      }
+    }, 220);
   }
 
   public setVolume(vol: number): void {
     this.volume = Math.max(0, Math.min(1, vol));
-    if (this.ctx && this.masterGain) {
-      this.masterGain.gain.setTargetAtTime(this.effectiveMasterGain, this.ctx.currentTime, 0.05);
+    if (this.gameplayActive && this.ctx && this.masterGain) {
+      this.setParamSmooth(this.masterGain.gain, this.effectiveMasterGain, this.ctx.currentTime, 0.06);
     }
   }
 
@@ -103,266 +396,304 @@ export class SoundEngine {
   }
 
   public setElectricLoco(isElectric: boolean): void {
+    const changed = this.isElectricLoco !== isElectric;
     this.isElectricLoco = isElectric;
+    if (changed && this.initialized) {
+      this.rebuildEngineGraph();
+    }
   }
 
   public toggleMute(): boolean {
     this.muted = !this.muted;
-    if (this.ctx && this.masterGain) {
-      this.masterGain.gain.setTargetAtTime(this.effectiveMasterGain, this.ctx.currentTime, 0.05);
+    if (this.gameplayActive && this.ctx && this.masterGain) {
+      this.setParamSmooth(this.masterGain.gain, this.effectiveMasterGain, this.ctx.currentTime, 0.06);
     }
     return this.muted;
   }
 
   public setRainAmbient(active: boolean): void {
     this.isRainActive = active;
-    if (this.ctx && this.rainGain) {
-      this.rainGain.gain.setTargetAtTime(active ? 0.1 : 0, this.ctx.currentTime, 0.2);
+    if (this.gameplayActive && this.ctx && this.rainGain) {
+      this.setParamSmooth(this.rainGain.gain, active ? 0.08 : 0, this.ctx.currentTime, 0.06);
     }
   }
 
-  private createNoiseBuffer(ctx: AudioContext): AudioBuffer {
-    const len = ctx.sampleRate * 2;
+  /**
+   * Seamless overlap-add crossfade at loop boundaries with constant-power weights (zero seam click).
+   */
+  private overlapAddLoopBuffer(
+    ctx: AudioContext,
+    raw: Float32Array,
+    len: number,
+    fadeSamples: number
+  ): AudioBuffer {
     const buf = ctx.createBuffer(1, len, ctx.sampleRate);
     const data = buf.getChannelData(0);
-    // Slightly pink-tinted noise so filtered hits feel warm rather than harsh white static
-    let b0 = 0;
-    let b1 = 0;
-    for (let i = 0; i < len; i++) {
-      const white = Math.random() * 2 - 1;
-      b0 = 0.96 * b0 + white * 0.04;
-      b1 = 0.85 * b1 + white * 0.15;
-      data[i] = Math.max(-1, Math.min(1, (b0 + b1 + white * 0.25) * 0.9));
+    data.set(raw.subarray(0, len));
+    for (let i = 0; i < fadeSamples; i++) {
+      const t = (i + 0.5) / fadeSamples;
+      const wTail = Math.cos(t * Math.PI * 0.5);
+      const wHead = Math.sin(t * Math.PI * 0.5);
+      data[i] = Math.max(-1, Math.min(1, raw[len + i] * wTail + raw[i] * wHead));
     }
     return buf;
   }
 
-  private setupDieselEngine(ctx: AudioContext): void {
-    // Hard low-pass strictly below 220 Hz for warm, deep EMD diesel thump/chug
-    this.dieselFilter = ctx.createBiquadFilter();
-    this.dieselFilter.type = 'lowpass';
-    this.dieselFilter.frequency.value = 118;
-    this.dieselFilter.Q.value = 0.55;
+  private createPinkNoiseBuffer(ctx: AudioContext): AudioBuffer {
+    const len = Math.round(ctx.sampleRate * 4.5); // >= 4.0 seconds
+    const fadeSamples = Math.round(ctx.sampleRate * 0.35);
+    const total = len + fadeSamples;
+    const raw = new Float32Array(total);
 
-    this.dieselChugAmp = ctx.createGain();
-    this.dieselChugAmp.gain.value = 0.62;
+    let b0 = 0;
+    let b1 = 0;
+    for (let w = 0; w < 2048; w++) {
+      const white = Math.random() * 2 - 1;
+      b0 = 0.96 * b0 + white * 0.04;
+      b1 = 0.85 * b1 + white * 0.15;
+    }
 
-    this.dieselGain = ctx.createGain();
-    this.dieselGain.gain.value = 0.24;
+    for (let i = 0; i < total; i++) {
+      const white = Math.random() * 2 - 1;
+      b0 = 0.96 * b0 + white * 0.04;
+      b1 = 0.85 * b1 + white * 0.15;
+      raw[i] = Math.max(-1, Math.min(1, (b0 + b1 + white * 0.2) * 0.82));
+    }
 
-    // Deep sub-bass prime-mover sine (45–95 Hz)
-    this.dieselOscA = ctx.createOscillator();
-    this.dieselOscA.type = 'sine';
-    this.dieselOscA.frequency.value = 46;
-
-    // Subtle soft second harmonic triangle for diesel piston warmth (tamed by <220 Hz lowpass)
-    this.dieselOscB = ctx.createOscillator();
-    this.dieselOscB.type = 'triangle';
-    this.dieselOscB.frequency.value = 92;
-
-    const oscBGain = ctx.createGain();
-    oscBGain.gain.value = 0.22;
-
-    // Deep combustion rumble bed from pink-tinted noise buffer
-    const rumbleSrc = ctx.createBufferSource();
-    rumbleSrc.buffer = this.noiseBuffer;
-    rumbleSrc.loop = true;
-    const rumbleFilter = ctx.createBiquadFilter();
-    rumbleFilter.type = 'lowpass';
-    rumbleFilter.frequency.value = 125;
-    rumbleFilter.Q.value = 0.5;
-    const rumbleGain = ctx.createGain();
-    rumbleGain.gain.value = 0.22;
-    rumbleSrc.connect(rumbleFilter);
-    rumbleFilter.connect(rumbleGain);
-    rumbleGain.connect(this.dieselFilter);
-    rumbleSrc.start();
-
-    // Smooth rhythmic EMD diesel chug pulse AM LFO (tempo rises cleanly from Notch 0 to 8)
-    this.dieselChugLfo = ctx.createOscillator();
-    this.dieselChugLfo.type = 'sine';
-    this.dieselChugLfo.frequency.value = 3.4;
-
-    this.dieselChugDepth = ctx.createGain();
-    this.dieselChugDepth.gain.value = 0.22;
-    this.dieselChugLfo.connect(this.dieselChugDepth);
-    this.dieselChugDepth.connect(this.dieselChugAmp.gain);
-
-    this.dieselOscA.connect(this.dieselFilter);
-    this.dieselOscB.connect(oscBGain);
-    oscBGain.connect(this.dieselFilter);
-    this.dieselFilter.connect(this.dieselChugAmp);
-    this.dieselChugAmp.connect(this.dieselGain);
-    this.dieselGain.connect(this.compressor!);
-
-    this.dieselOscA.start();
-    this.dieselOscB.start();
-    this.dieselChugLfo.start();
+    return this.overlapAddLoopBuffer(ctx, raw, len, fadeSamples);
   }
 
-  private setupElectricTraction(ctx: AudioContext): void {
-    this.electricFilter = ctx.createBiquadFilter();
-    this.electricFilter.type = 'lowpass';
-    this.electricFilter.frequency.value = 460;
-    this.electricFilter.Q.value = 0.65;
+  private createBrownNoiseBuffer(ctx: AudioContext): AudioBuffer {
+    const len = Math.round(ctx.sampleRate * 4.5); // >= 4.0 seconds
+    const fadeSamples = Math.round(ctx.sampleRate * 0.35);
+    const total = len + fadeSamples;
+    const raw = new Float32Array(total);
 
-    this.electricGain = ctx.createGain();
-    this.electricGain.gain.value = 0;
+    let walk = 0;
+    for (let w = 0; w < 2048; w++) {
+      walk = walk * 0.986 + (Math.random() * 2 - 1) * 0.055;
+    }
 
-    this.electricOscA = ctx.createOscillator();
-    this.electricOscA.type = 'sine';
-    this.electricOscA.frequency.value = 110;
+    let mean = 0;
+    for (let i = 0; i < total; i++) {
+      walk = walk * 0.986 + (Math.random() * 2 - 1) * 0.058;
+      walk = Math.max(-1, Math.min(1, walk));
+      raw[i] = walk;
+      mean += walk;
+    }
+    mean /= total;
+    for (let i = 0; i < total; i++) {
+      raw[i] = Math.max(-1, Math.min(1, (raw[i] - mean) * 1.45));
+    }
 
-    this.electricOscB = ctx.createOscillator();
-    this.electricOscB.type = 'sine';
-    this.electricOscB.frequency.value = 220;
-
-    const oscBGain = ctx.createGain();
-    oscBGain.gain.value = 0.35;
-
-    this.electricOscA.connect(this.electricFilter);
-    this.electricOscB.connect(oscBGain);
-    oscBGain.connect(this.electricFilter);
-    this.electricFilter.connect(this.electricGain);
-    this.electricGain.connect(this.compressor!);
-
-    this.electricOscA.start();
-    this.electricOscB.start();
+    return this.overlapAddLoopBuffer(ctx, raw, len, fadeSamples);
   }
 
-  private setupBrakesAndRain(ctx: AudioContext): void {
-    if (!this.noiseBuffer) return;
+  private setupTrackBrakeAndHornBuses(ctx: AudioContext): void {
+    if (!this.pinkNoiseBuffer || !this.brownNoiseBuffer || !this.compressor) return;
+    const t0 = ctx.currentTime;
 
-    // Gentle pneumatic air-brake hiss (warm bandpass, capped low)
+    // Wheel-rail rolling rumble
+    const rollSrc = ctx.createBufferSource();
+    rollSrc.buffer = this.brownNoiseBuffer;
+    rollSrc.loop = true;
+
+    this.rollFilter = ctx.createBiquadFilter();
+    this.rollFilter.type = 'bandpass';
+    this.rollFilter.frequency.setValueAtTime(185, t0);
+    this.rollFilter.Q.setValueAtTime(0.85, t0);
+
+    this.rollGain = ctx.createGain();
+    this.rollGain.gain.setValueAtTime(0, t0);
+    this.lastParamTargets.set(this.rollGain.gain, 0);
+
+    rollSrc.connect(this.rollFilter);
+    this.rollFilter.connect(this.rollGain);
+    this.rollGain.connect(this.compressor);
+    rollSrc.start(t0);
+
+    // Pneumatic brake pipe exhaust hiss
     const hissSrc = ctx.createBufferSource();
-    hissSrc.buffer = this.noiseBuffer;
+    hissSrc.buffer = this.pinkNoiseBuffer;
     hissSrc.loop = true;
 
     const hissFilter = ctx.createBiquadFilter();
     hissFilter.type = 'bandpass';
-    hissFilter.frequency.value = 1850;
-    hissFilter.Q.value = 0.8;
+    hissFilter.frequency.setValueAtTime(1600, t0);
+    hissFilter.Q.setValueAtTime(0.8, t0);
 
     this.brakeHissGain = ctx.createGain();
-    this.brakeHissGain.gain.value = 0;
+    this.brakeHissGain.gain.setValueAtTime(0, t0);
+    this.lastParamTargets.set(this.brakeHissGain.gain, 0);
 
     hissSrc.connect(hissFilter);
     hissFilter.connect(this.brakeHissGain);
-    this.brakeHissGain.connect(this.compressor!);
-    hissSrc.start();
+    this.brakeHissGain.connect(this.compressor);
+    hissSrc.start(t0);
 
-    // Soft rain wash
+    // Subtle brake-shoe friction squeal (< 15 km/h)
+    const squealSrc = ctx.createBufferSource();
+    squealSrc.buffer = this.pinkNoiseBuffer;
+    squealSrc.loop = true;
+
+    const squealFilter = ctx.createBiquadFilter();
+    squealFilter.type = 'bandpass';
+    squealFilter.frequency.setValueAtTime(1480, t0);
+    squealFilter.Q.setValueAtTime(7.5, t0);
+
+    this.brakeSquealGain = ctx.createGain();
+    this.brakeSquealGain.gain.setValueAtTime(0, t0);
+    this.lastParamTargets.set(this.brakeSquealGain.gain, 0);
+
+    squealSrc.connect(squealFilter);
+    squealFilter.connect(this.brakeSquealGain);
+    this.brakeSquealGain.connect(this.compressor);
+    squealSrc.start(t0);
+
+    // Curve flange screech (Stage 1 overspeed)
+    const flangeSrc = ctx.createBufferSource();
+    flangeSrc.buffer = this.pinkNoiseBuffer;
+    flangeSrc.loop = true;
+
+    const flangeFilter = ctx.createBiquadFilter();
+    flangeFilter.type = 'bandpass';
+    flangeFilter.frequency.setValueAtTime(2160, t0);
+    flangeFilter.Q.setValueAtTime(6.2, t0);
+
+    this.flangeScreechGain = ctx.createGain();
+    this.flangeScreechGain.gain.setValueAtTime(0, t0);
+    this.lastParamTargets.set(this.flangeScreechGain.gain, 0);
+
+    flangeSrc.connect(flangeFilter);
+    flangeFilter.connect(this.flangeScreechGain);
+    this.flangeScreechGain.connect(this.compressor);
+    flangeSrc.start(t0);
+
+    // Monsoon rain ambiance
     const rainSrc = ctx.createBufferSource();
-    rainSrc.buffer = this.noiseBuffer;
+    rainSrc.buffer = this.pinkNoiseBuffer;
     rainSrc.loop = true;
 
     const rainFilter = ctx.createBiquadFilter();
     rainFilter.type = 'lowpass';
-    rainFilter.frequency.value = 1350;
+    rainFilter.frequency.setValueAtTime(1280, t0);
 
     this.rainGain = ctx.createGain();
-    this.rainGain.gain.value = this.isRainActive ? 0.1 : 0;
+    this.rainGain.gain.setValueAtTime(0, t0);
+    this.lastParamTargets.set(this.rainGain.gain, 0);
 
     rainSrc.connect(rainFilter);
     rainFilter.connect(this.rainGain);
-    this.rainGain.connect(this.compressor!);
-    rainSrc.start();
+    this.rainGain.connect(this.compressor);
+    rainSrc.start(t0);
 
-    // Deep gravel ballast drag rumble during Stage 2–3 derailment
+    // Gravel ballast drag rumble during derailment
     const grindSrc = ctx.createBufferSource();
-    grindSrc.buffer = this.noiseBuffer;
+    grindSrc.buffer = this.brownNoiseBuffer;
     grindSrc.loop = true;
 
     const grindFilter = ctx.createBiquadFilter();
     grindFilter.type = 'lowpass';
-    grindFilter.frequency.value = 230;
-    grindFilter.Q.value = 0.85;
+    grindFilter.frequency.setValueAtTime(220, t0);
+    grindFilter.Q.setValueAtTime(0.8, t0);
 
     this.ballastGrindGain = ctx.createGain();
-    this.ballastGrindGain.gain.value = 0;
+    this.ballastGrindGain.gain.setValueAtTime(0, t0);
+    this.lastParamTargets.set(this.ballastGrindGain.gain, 0);
 
     grindSrc.connect(grindFilter);
     grindFilter.connect(this.ballastGrindGain);
-    this.ballastGrindGain.connect(this.compressor!);
-    grindSrc.start();
-  }
+    this.ballastGrindGain.connect(this.compressor);
+    grindSrc.start(t0);
 
-  private setupHorn(ctx: AudioContext): void {
+    // Warm dual-tone horn (low-passed triangle, zero square/sawtooth)
     const hornFilter = ctx.createBiquadFilter();
     hornFilter.type = 'lowpass';
-    hornFilter.frequency.value = 1150;
-    hornFilter.Q.value = 0.9;
+    hornFilter.frequency.setValueAtTime(760, t0);
+    hornFilter.Q.setValueAtTime(0.85, t0);
 
     this.hornGain = ctx.createGain();
-    this.hornGain.gain.value = 0;
+    this.hornGain.gain.setValueAtTime(0, t0);
+    this.lastParamTargets.set(this.hornGain.gain, 0);
 
-    this.hornOscA = ctx.createOscillator();
-    this.hornOscA.type = 'sawtooth';
-    this.hornOscA.frequency.value = 311.13;
+    const hornOscA = ctx.createOscillator();
+    hornOscA.type = 'triangle';
+    hornOscA.frequency.setValueAtTime(311.13, t0);
 
-    this.hornOscB = ctx.createOscillator();
-    this.hornOscB.type = 'sawtooth';
-    this.hornOscB.frequency.value = 392.0;
+    const hornOscB = ctx.createOscillator();
+    hornOscB.type = 'triangle';
+    hornOscB.frequency.setValueAtTime(392.0, t0);
 
-    this.hornOscA.connect(hornFilter);
-    this.hornOscB.connect(hornFilter);
+    hornOscA.connect(hornFilter);
+    hornOscB.connect(hornFilter);
     hornFilter.connect(this.hornGain);
-    this.hornGain.connect(this.compressor!);
+    this.hornGain.connect(this.compressor);
 
-    this.hornOscA.start();
-    this.hornOscB.start();
+    hornOscA.start(t0);
+    hornOscB.start(t0);
   }
 
   public setHorn(held: boolean): void {
+    if (!this.gameplayActive) held = false;
     if (held) this.unlock();
-    this.hornHeld = held;
     if (!this.ctx || !this.hornGain) return;
-
     const now = this.ctx.currentTime;
-    this.hornGain.gain.setTargetAtTime(held ? 0.24 : 0, now, 0.05);
+    const target = held && this.gameplayActive ? 0.22 : 0;
+    this.setParamSmooth(this.hornGain.gain, target, now, held ? 0.025 : 0.04);
   }
 
   public triggerCrash(): void {
-    if (!this.ctx || !this.compressor || !this.noiseBuffer || this.muted) return;
+    if (!this.gameplayActive || !this.ctx || !this.compressor || !this.brownNoiseBuffer || this.muted) return;
     const now = this.ctx.currentTime;
 
-    // Heavy low impact boom
     const boomOsc = this.ctx.createOscillator();
     boomOsc.type = 'sine';
-    boomOsc.frequency.setValueAtTime(98, now);
-    boomOsc.frequency.exponentialRampToValueAtTime(26, now + 0.72);
+    boomOsc.frequency.setValueAtTime(112, now);
+    boomOsc.frequency.exponentialRampToValueAtTime(52, now + 0.72);
 
+    const boomEnd = now + 0.92;
     const boomGain = this.ctx.createGain();
-    boomGain.gain.setValueAtTime(0.0001, now);
-    boomGain.gain.setTargetAtTime(0.45, now, 0.02);
-    boomGain.gain.setTargetAtTime(0.0001, now + 0.14, 0.24);
+    boomGain.gain.setValueAtTime(0, now);
+    boomGain.gain.linearRampToValueAtTime(0.36, now + 0.035);
+    boomGain.gain.linearRampToValueAtTime(0, boomEnd);
+
     boomOsc.connect(boomGain);
     boomGain.connect(this.compressor);
+    boomOsc.onended = () => {
+      boomOsc.disconnect();
+      boomGain.disconnect();
+    };
     boomOsc.start(now);
-    boomOsc.stop(now + 1.15);
+    boomOsc.stop(boomEnd + 0.035);
 
-    // Muffled metallic crunch burst
     const crunchSrc = this.ctx.createBufferSource();
-    crunchSrc.buffer = this.noiseBuffer;
+    crunchSrc.buffer = this.brownNoiseBuffer;
 
     const lp = this.ctx.createBiquadFilter();
     lp.type = 'lowpass';
-    lp.frequency.setValueAtTime(520, now);
-    lp.Q.value = 0.7;
+    lp.frequency.setValueAtTime(420, now);
+    lp.Q.setValueAtTime(0.65, now);
 
+    const crunchEnd = now + 1.25;
     const crunchGain = this.ctx.createGain();
-    crunchGain.gain.setValueAtTime(0.0001, now);
-    crunchGain.gain.setTargetAtTime(0.38, now, 0.02);
-    crunchGain.gain.setTargetAtTime(0.0001, now + 0.22, 0.3);
+    crunchGain.gain.setValueAtTime(0, now);
+    crunchGain.gain.linearRampToValueAtTime(0.32, now + 0.035);
+    crunchGain.gain.linearRampToValueAtTime(0, crunchEnd);
 
     crunchSrc.connect(lp);
     lp.connect(crunchGain);
     crunchGain.connect(this.compressor);
+    crunchSrc.onended = () => {
+      crunchSrc.disconnect();
+      lp.disconnect();
+      crunchGain.disconnect();
+    };
     crunchSrc.start(now);
-    crunchSrc.stop(now + 1.55);
+    crunchSrc.stop(crunchEnd + 0.035);
   }
 
   public triggerGuardWhistle(): void {
+    if (!this.gameplayActive) return;
     this.unlock();
     if (!this.ctx || !this.compressor || this.muted) return;
     const now = this.ctx.currentTime;
@@ -374,6 +705,7 @@ export class SoundEngine {
 
     for (const [startOff, dur] of bursts) {
       const t0 = now + startOff;
+      const endTime = t0 + dur;
       const osc = this.ctx.createOscillator();
       osc.type = 'sine';
       osc.frequency.setValueAtTime(2420, t0);
@@ -382,256 +714,312 @@ export class SoundEngine {
       trill.type = 'sine';
       trill.frequency.setValueAtTime(17, t0);
       const trillDepth = this.ctx.createGain();
-      trillDepth.gain.setValueAtTime(95, t0);
+      trillDepth.gain.setValueAtTime(85, t0);
       trill.connect(trillDepth);
       trillDepth.connect(osc.frequency);
 
       const g = this.ctx.createGain();
-      g.gain.setValueAtTime(0.0001, t0);
-      g.gain.setTargetAtTime(0.11, t0, 0.03);
-      g.gain.setTargetAtTime(0.0001, t0 + dur - 0.06, 0.04);
+      g.gain.setValueAtTime(0, t0);
+      g.gain.linearRampToValueAtTime(0.1, t0 + 0.03);
+      g.gain.setValueAtTime(0.1, endTime - 0.045);
+      g.gain.linearRampToValueAtTime(0, endTime);
 
       osc.connect(g);
       g.connect(this.compressor);
+      osc.onended = () => {
+        osc.disconnect();
+        trill.disconnect();
+        trillDepth.disconnect();
+        g.disconnect();
+      };
       osc.start(t0);
       trill.start(t0);
-      osc.stop(t0 + dur + 0.14);
-      trill.stop(t0 + dur + 0.14);
+      osc.stop(endTime + 0.035);
+      trill.stop(endTime + 0.035);
     }
   }
 
   public triggerAIHorn(): void {
-    if (!this.ctx || !this.compressor || this.muted) return;
+    if (!this.gameplayActive || !this.ctx || !this.compressor || this.muted) return;
     const now = this.ctx.currentTime;
+    const endTime = now + 0.88;
 
     const filter = this.ctx.createBiquadFilter();
     filter.type = 'lowpass';
-    filter.frequency.value = 920;
-    filter.Q.value = 1.0;
+    filter.frequency.setValueAtTime(740, now);
+    filter.Q.setValueAtTime(0.85, now);
 
     const g = this.ctx.createGain();
-    g.gain.setValueAtTime(0.0001, now);
-    g.gain.setTargetAtTime(0.1, now, 0.06);
-    g.gain.setTargetAtTime(0.0001, now + 0.56, 0.11);
+    g.gain.setValueAtTime(0, now);
+    g.gain.linearRampToValueAtTime(0.09, now + 0.1);
+    g.gain.setValueAtTime(0.09, now + 0.56);
+    g.gain.linearRampToValueAtTime(0, endTime);
 
     const oscA = this.ctx.createOscillator();
-    oscA.type = 'sawtooth';
+    oscA.type = 'triangle';
     oscA.frequency.setValueAtTime(329.63, now);
-    oscA.frequency.setTargetAtTime(304, now + 0.25, 0.35);
+    oscA.frequency.linearRampToValueAtTime(304, endTime);
 
     const oscB = this.ctx.createOscillator();
-    oscB.type = 'sawtooth';
+    oscB.type = 'triangle';
     oscB.frequency.setValueAtTime(415.3, now);
-    oscB.frequency.setTargetAtTime(382, now + 0.25, 0.35);
+    oscB.frequency.linearRampToValueAtTime(382, endTime);
 
     oscA.connect(filter);
     oscB.connect(filter);
     filter.connect(g);
     g.connect(this.compressor);
 
+    oscA.onended = () => {
+      oscA.disconnect();
+      oscB.disconnect();
+      filter.disconnect();
+      g.disconnect();
+    };
     oscA.start(now);
     oscB.start(now);
-    oscA.stop(now + 1.05);
-    oscB.stop(now + 1.05);
+    oscA.stop(endTime + 0.035);
+    oscB.stop(endTime + 0.035);
   }
 
   public triggerPassingWhoosh(relativeSpeedMs: number): void {
-    if (!this.ctx || !this.compressor || !this.noiseBuffer || this.muted) return;
+    if (!this.gameplayActive || !this.ctx || !this.compressor || !this.brownNoiseBuffer || this.muted) return;
     const now = this.ctx.currentTime;
     const speedFactor = Math.max(0.55, Math.min(1.25, relativeSpeedMs / 40));
 
     const src = this.ctx.createBufferSource();
-    src.buffer = this.noiseBuffer;
+    src.buffer = this.brownNoiseBuffer;
     src.loop = true;
 
     const lp = this.ctx.createBiquadFilter();
     lp.type = 'lowpass';
-    lp.frequency.setValueAtTime(680 * speedFactor, now);
-    lp.frequency.setTargetAtTime(190, now + 0.12, 0.28);
-    lp.Q.value = 0.7;
+    lp.frequency.setValueAtTime(520 * speedFactor, now);
+    lp.frequency.linearRampToValueAtTime(160, now + 0.9);
+    lp.Q.setValueAtTime(0.7, now);
 
+    const endTime = now + 0.94;
     const g = this.ctx.createGain();
-    g.gain.setValueAtTime(0.0001, now);
-    g.gain.setTargetAtTime(0.22 * speedFactor, now, 0.08);
-    g.gain.setTargetAtTime(0.0001, now + 0.32, 0.22);
+    g.gain.setValueAtTime(0, now);
+    g.gain.linearRampToValueAtTime(0.2 * speedFactor, now + 0.16);
+    g.gain.linearRampToValueAtTime(0, endTime);
 
     src.connect(lp);
     lp.connect(g);
     g.connect(this.compressor);
+    src.onended = () => {
+      src.disconnect();
+      lp.disconnect();
+      g.disconnect();
+    };
     src.start(now);
-    src.stop(now + 1.25);
+    src.stop(endTime + 0.035);
 
-    // Subtle sub-bass pressure thump
     const thump = this.ctx.createOscillator();
     thump.type = 'sine';
-    thump.frequency.setValueAtTime(84, now);
-    thump.frequency.exponentialRampToValueAtTime(34, now + 0.34);
+    thump.frequency.setValueAtTime(104, now);
+    thump.frequency.linearRampToValueAtTime(60, now + 0.36);
 
+    const thumpEnd = now + 0.42;
     const tg = this.ctx.createGain();
-    tg.gain.setValueAtTime(0.0001, now);
-    tg.gain.setTargetAtTime(0.18 * speedFactor, now, 0.04);
-    tg.gain.setTargetAtTime(0.0001, now + 0.15, 0.12);
+    tg.gain.setValueAtTime(0, now);
+    tg.gain.linearRampToValueAtTime(0.15 * speedFactor, now + 0.06);
+    tg.gain.linearRampToValueAtTime(0, thumpEnd);
 
     thump.connect(tg);
     tg.connect(this.compressor);
+    thump.onended = () => {
+      thump.disconnect();
+      tg.disconnect();
+    };
     thump.start(now);
-    thump.stop(now + 0.65);
+    thump.stop(thumpEnd + 0.035);
   }
 
-  /**
-   * Quiet, subtle double-beep overspeed advisory triggered once every 2.0 seconds (never a harsh siren).
-   */
   private triggerOverspeedDoubleBeep(now: number): void {
     if (!this.ctx || !this.compressor || this.muted) return;
     if (now - this.lastOverspeedBeepAt < 2.0) return;
     this.lastOverspeedBeepAt = now;
 
-    const offsets = [0, 0.16];
-    for (const off of offsets) {
+    for (const off of [0, 0.18]) {
       const t0 = now + off;
+      const endTime = t0 + 0.11;
       const osc = this.ctx.createOscillator();
       osc.type = 'sine';
       osc.frequency.setValueAtTime(520, t0);
 
       const g = this.ctx.createGain();
-      g.gain.setValueAtTime(0.0001, t0);
-      g.gain.setTargetAtTime(0.055, t0, 0.015);
-      g.gain.setTargetAtTime(0.0001, t0 + 0.075, 0.025);
+      g.gain.setValueAtTime(0, t0);
+      g.gain.linearRampToValueAtTime(0.045, t0 + 0.02);
+      g.gain.linearRampToValueAtTime(0, endTime);
 
       osc.connect(g);
       g.connect(this.compressor);
+      osc.onended = () => {
+        osc.disconnect();
+        g.disconnect();
+      };
       osc.start(t0);
-      osc.stop(t0 + 0.18);
+      osc.stop(endTime + 0.035);
     }
   }
 
   private triggerSleeperThud(intensity = 1): void {
     if (!this.ctx || !this.compressor || this.muted) return;
     const now = this.ctx.currentTime;
+    const endTime = now + 0.12;
 
     const osc = this.ctx.createOscillator();
     osc.type = 'sine';
-    osc.frequency.setValueAtTime(98, now);
-    osc.frequency.exponentialRampToValueAtTime(38, now + 0.1);
+    osc.frequency.setValueAtTime(106, now);
+    osc.frequency.linearRampToValueAtTime(58, endTime);
 
     const g = this.ctx.createGain();
-    g.gain.setValueAtTime(0.0001, now);
-    g.gain.setTargetAtTime(Math.min(0.28, 0.18 * intensity), now, 0.012);
-    g.gain.setTargetAtTime(0.0001, now + 0.045, 0.045);
+    g.gain.setValueAtTime(0, now);
+    g.gain.linearRampToValueAtTime(Math.min(0.2, 0.14 * intensity), now + 0.018);
+    g.gain.linearRampToValueAtTime(0, endTime);
 
     osc.connect(g);
     g.connect(this.compressor);
+    osc.onended = () => {
+      osc.disconnect();
+      g.disconnect();
+    };
     osc.start(now);
-    osc.stop(now + 0.22);
+    osc.stop(endTime + 0.035);
   }
 
-  /**
-   * Soft, muffled low-mid broad-gauge track clack (140–240 Hz filtered noise burst, zero sharp clicks).
-   */
   private triggerTrackClack(speedMs: number): void {
-    if (!this.ctx || !this.compressor || !this.noiseBuffer || this.muted) return;
+    if (!this.ctx || !this.compressor || !this.brownNoiseBuffer || this.muted) return;
+    if (speedMs * 3.6 < 0.5) return;
 
     const now = this.ctx.currentTime;
     const bogieGap = Math.max(0.075, Math.min(0.22, 2.2 / Math.max(speedMs, 3.5)));
-    const thudVol = Math.min(0.22, 0.07 + speedMs * 0.0045);
+    const thudVol = Math.min(0.16, 0.05 + speedMs * 0.0035);
 
     for (let b = 0; b < 2; b++) {
-      const t = now + b * bogieGap;
+      const t0 = now + b * bogieGap;
+      const endTime = t0 + 0.085;
       const src = this.ctx.createBufferSource();
-      src.buffer = this.noiseBuffer;
+      src.buffer = this.brownNoiseBuffer;
 
       const bp = this.ctx.createBiquadFilter();
       bp.type = 'bandpass';
-      bp.frequency.value = b === 0 ? 175 : 210;
-      bp.Q.value = 1.0;
+      bp.frequency.setValueAtTime(b === 0 ? 170 : 210, t0);
+      bp.Q.setValueAtTime(0.9, t0);
 
       const g = this.ctx.createGain();
-      g.gain.setValueAtTime(0.0001, t);
-      g.gain.linearRampToValueAtTime(thudVol, t + 0.014);
-      g.gain.setTargetAtTime(0.0001, t + 0.025, 0.032);
+      g.gain.setValueAtTime(0, t0);
+      g.gain.linearRampToValueAtTime(thudVol, t0 + 0.016);
+      g.gain.linearRampToValueAtTime(0, endTime);
 
       src.connect(bp);
       bp.connect(g);
       g.connect(this.compressor);
-      src.start(t);
-      src.stop(t + 0.14);
+      src.onended = () => {
+        src.disconnect();
+        bp.disconnect();
+        g.disconnect();
+      };
+      src.start(t0);
+      src.stop(endTime + 0.035);
     }
   }
 
   public update(t: TrainTelemetry): void {
-    if (!this.initialized || !this.ctx) return;
+    if (!this.gameplayActive || !this.initialized || !this.ctx) return;
     const now = this.ctx.currentTime;
 
     const isDerailed = t.outcome === 'derailed' || t.derailStage >= 2;
-    const load = isDerailed ? 0 : Math.max(t.engineLoad, t.throttleNotch / 9.2);
+    const canRoll = !isDerailed && t.speedKmh >= 0.5;
+    const isOverspeedWarn =
+      canRoll && t.outcome === 'running' && (t.isCurveOverspeed || t.derailStage === 1) && t.speedKmh > 12;
 
-    if (this.isElectricLoco) {
-      if (this.dieselGain) this.dieselGain.gain.setTargetAtTime(0, now, 0.05);
-
-      if (this.electricOscA && this.electricOscB && this.electricFilter && this.electricGain) {
-        const speedNorm = Math.min(1, t.speedKmh / 120);
-        const fBase = 115 + speedNorm * 195 + load * 45;
-        this.electricOscA.frequency.setTargetAtTime(fBase, now, 0.05);
-        this.electricOscB.frequency.setTargetAtTime(fBase * 2.0, now, 0.05);
-        this.electricFilter.frequency.setTargetAtTime(360 + speedNorm * 220, now, 0.05);
-        const eVol = isDerailed ? 0 : 0.02 + load * 0.065 + speedNorm * 0.035;
-        this.electricGain.gain.setTargetAtTime(eVol, now, 0.05);
-      }
-    } else {
-      if (this.electricGain) this.electricGain.gain.setTargetAtTime(0, now, 0.05);
-
-      if (
-        this.dieselOscA &&
-        this.dieselOscB &&
-        this.dieselChugLfo &&
-        this.dieselChugDepth &&
-        this.dieselFilter &&
-        this.dieselGain
-      ) {
-        // Warm sub-bass EMD diesel thump (45–95 Hz), filter strictly < 220 Hz
-        const fA = 45 + load * 48;
-        this.dieselOscA.frequency.setTargetAtTime(fA, now, 0.05);
-        this.dieselOscB.frequency.setTargetAtTime(fA * 2.0, now, 0.05);
-        this.dieselChugLfo.frequency.setTargetAtTime(3.3 + load * 8.2, now, 0.05);
-        this.dieselChugDepth.gain.setTargetAtTime(0.2 + load * 0.14, now, 0.05);
-        this.dieselFilter.frequency.setTargetAtTime(118 + load * 96, now, 0.05);
-        const engVol = t.outcome === 'derailed' ? 0.05 : isDerailed ? 0.1 : 0.22 + load * 0.18;
-        this.dieselGain.gain.setTargetAtTime(engVol, now, 0.05);
-      }
+    if (!canRoll && !this.rollingMuted) {
+      this.rollingMuted = true;
+      this.setParamSmooth(this.rollGain?.gain ?? null, 0, now, 0.06);
+      this.setParamSmooth(this.brakeSquealGain?.gain ?? null, 0, now, 0.06);
+      this.setParamSmooth(this.flangeScreechGain?.gain ?? null, 0, now, 0.06);
     }
 
-    if (t.railJointTriggered && !isDerailed) {
+    if (t.railJointTriggered && canRoll) {
       this.triggerTrackClack(t.speedMs);
     }
-
-    if (t.sleeperThudTriggered) {
-      this.triggerSleeperThud(Math.min(1.25, 0.55 + t.speedMs / 25));
+    if (t.sleeperThudTriggered && t.speedKmh >= 0.5) {
+      this.triggerSleeperThud(Math.min(1.2, 0.55 + t.speedMs / 25));
     }
-
-    if (this.ballastGrindGain) {
-      const grindActive = (t.derailStage === 2 || t.derailStage === 3) && t.speedKmh > 1.0;
-      const grindVol = grindActive ? Math.min(0.26, 0.05 + (t.speedKmh / 100) * 0.21) : 0;
-      this.ballastGrindGain.gain.setTargetAtTime(grindVol, now, 0.05);
-    }
-
-    if (this.brakeHissGain) {
-      const brakingAtSpeed = !isDerailed && t.brakePressure > 0.05 && t.speedKmh > 1.5;
-      const hissVol = brakingAtSpeed ? Math.min(0.095, t.brakePressure * 0.095) : 0;
-      this.brakeHissGain.gain.setTargetAtTime(hissVol, now, 0.05);
-    }
-
-    // Quiet subtle double-beep once every 2s during curve overspeed or Stage 1 wheel climb
-    if (
-      !isDerailed &&
-      t.outcome === 'running' &&
-      (t.isCurveOverspeed || t.derailStage === 1) &&
-      t.speedKmh > 12
-    ) {
+    if (isOverspeedWarn) {
       this.triggerOverspeedDoubleBeep(now);
     }
 
-    if (this.hornGain) {
-      this.hornGain.gain.setTargetAtTime(this.hornHeld ? 0.24 : 0, now, 0.05);
+    // Throttle continuous setTargetAtTime checks to ~16 Hz
+    if (this.lastParamUpdateAt >= 0 && now - this.lastParamUpdateAt < 0.06) {
+      return;
     }
+    this.lastParamUpdateAt = now;
+
+    const slipBoost = t.isWheelSlip ? 0.25 : 0;
+    const load = isDerailed
+      ? 0
+      : Math.min(1.15, Math.max(t.engineLoad, t.throttleNotch / 8.8) + slipBoost);
+
+    if (this.isElectricLoco) {
+      const speedNorm = Math.min(1, t.speedKmh / 120);
+      const blowerVol = isDerailed ? 0.015 : 0.045 + load * 0.018;
+      const humVol = isDerailed ? 0.01 : 0.025 + load * 0.01;
+
+      const igbtFreq = 135 + speedNorm * 245 + load * 35 + (t.isWheelSlip ? 48 : 0);
+      const igbtVol = isDerailed || t.speedKmh < 0.8 && load < 0.05 ? 0 : load * 0.05 + speedNorm * 0.032;
+
+      this.setParamSmooth(this.elecBlowerGain?.gain ?? null, blowerVol, now, 0.06);
+      this.setParamSmooth(this.elecHumGain?.gain ?? null, humVol, now, 0.06);
+      this.setParamSmooth(this.elecIgbtOscA?.frequency ?? null, igbtFreq, now, 0.06);
+      this.setParamSmooth(this.elecIgbtOscB?.frequency ?? null, igbtFreq * 2.0, now, 0.06);
+      this.setParamSmooth(this.elecIgbtFilter?.frequency ?? null, 380 + speedNorm * 260, now, 0.06);
+      this.setParamSmooth(this.elecIgbtGain?.gain ?? null, igbtVol, now, 0.06);
+    } else {
+      // Diesel: deep non-pulsing brown-noise rumble (125-245 Hz) + pure soft sub-bass sine
+      const subFreq = 52 + load * 44; // 52 Hz idle -> ~96 Hz Notch 8
+      const rumbleCutoff = 125 + load * 120; // 125 Hz -> 245 Hz
+      const rumbleVol = t.outcome === 'derailed' ? 0.035 : isDerailed ? 0.075 : 0.15 + Math.min(0.18, load * 0.16);
+      const toneVol = t.outcome === 'derailed' ? 0.02 : isDerailed ? 0.04 : 0.09 + Math.min(0.11, load * 0.095);
+
+      this.setParamSmooth(this.dieselRumbleFilter?.frequency ?? null, rumbleCutoff, now, 0.06);
+      this.setParamSmooth(this.dieselRumbleGain?.gain ?? null, rumbleVol, now, 0.06);
+      this.setParamSmooth(this.dieselOscA?.frequency ?? null, subFreq, now, 0.06);
+      this.setParamSmooth(this.dieselToneFilter?.frequency ?? null, 150 + load * 90, now, 0.06);
+      this.setParamSmooth(this.dieselToneGain?.gain ?? null, toneVol, now, 0.06);
+    }
+
+    if (canRoll) {
+      this.rollingMuted = false;
+      const speedNorm = Math.min(1, t.speedKmh / 110);
+      this.setParamSmooth(this.rollFilter?.frequency ?? null, 165 + speedNorm * 75, now, 0.06);
+      this.setParamSmooth(this.rollGain?.gain ?? null, 0.015 + speedNorm * 0.085, now, 0.06);
+
+      const squealFrac =
+        t.speedKmh < 15 && t.brakePressure > 0.1
+          ? Math.min(1, t.brakePressure) *
+            Math.min(1, (15 - t.speedKmh) / 10) *
+            Math.min(1, t.speedKmh / 2.2)
+          : 0;
+      this.setParamSmooth(this.brakeSquealGain?.gain ?? null, squealFrac * 0.028, now, 0.06);
+      this.setParamSmooth(this.flangeScreechGain?.gain ?? null, isOverspeedWarn ? 0.032 : 0, now, 0.06);
+    } else {
+      this.setParamSmooth(this.rollGain?.gain ?? null, 0, now, 0.06);
+      this.setParamSmooth(this.brakeSquealGain?.gain ?? null, 0, now, 0.06);
+      this.setParamSmooth(this.flangeScreechGain?.gain ?? null, 0, now, 0.06);
+    }
+
+    const hissTarget = isDerailed
+      ? 0
+      : Math.max(
+          canRoll && t.brakePressure > 0.05 ? Math.min(0.06, t.brakePressure * 0.055) : 0,
+          t.airReleaseIntensity * 0.1
+        );
+    this.setParamSmooth(this.brakeHissGain?.gain ?? null, hissTarget, now, 0.06);
+
+    const grindActive = (t.derailStage === 2 || t.derailStage === 3) && t.speedKmh >= 0.5;
+    const grindVol = grindActive ? Math.min(0.22, 0.05 + (t.speedKmh / 100) * 0.17) : 0;
+    this.setParamSmooth(this.ballastGrindGain?.gain ?? null, grindVol, now, 0.06);
   }
 }

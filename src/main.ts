@@ -2,7 +2,7 @@ import * as THREE from 'three';
 import './style.css';
 import { SoundEngine } from './audio/SoundEngine';
 import { CameraController } from './camera/CameraController';
-import { START_S, TrainPhysics } from './physics/TrainPhysics';
+import { CarType, START_S, TrainPhysics } from './physics/TrainPhysics';
 import { LHBTrainRake } from './train/LHBCoach';
 import { BOGIE_PIVOT_OFFSET, WDP4D } from './train/WDP4D';
 import { HUD } from './ui/HUD';
@@ -12,9 +12,10 @@ import {
   MainMenu,
   savePlayerStats,
 } from './ui/MainMenu';
+import { triggerHaptic } from './utils/haptics';
 import { AITrainManager } from './world/AITrains';
 import { Environment, WeatherMode } from './world/Environment';
-import { LOCO_PALETTES, LocoId } from './world/ProceduralTextures';
+import { LOCO_PALETTES, LocoId, setTextureAnisotropy } from './world/ProceduralTextures';
 import { StationManager } from './world/Station';
 import { TrackSpline } from './world/TrackSpline';
 
@@ -28,17 +29,20 @@ function bootstrap(): void {
 
   const stats = loadPlayerStats();
   let lastSavedScore = stats.highScore;
-  let gameState: 'menu' | 'playing' = 'menu';
+  let gameState: 'menu' | 'playing' | 'paused' = 'menu';
 
   const renderer = new THREE.WebGLRenderer({
     canvas,
     antialias: true,
     powerPreference: 'high-performance',
+    logarithmicDepthBuffer: false,
   });
   renderer.setSize(window.innerWidth, window.innerHeight, false);
+  renderer.outputColorSpace = THREE.SRGBColorSpace;
   renderer.shadowMap.type = THREE.PCFShadowMap;
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
-  renderer.toneMappingExposure = 1.05;
+  renderer.toneMappingExposure = 1.1;
+  setTextureAnisotropy(renderer.capabilities.getMaxAnisotropy());
 
   const applyGraphicsPreset = (preset: GraphicsPreset) => {
     stats.graphics = preset;
@@ -59,8 +63,8 @@ function bootstrap(): void {
   const camera = new THREE.PerspectiveCamera(
     58,
     window.innerWidth / Math.max(1, window.innerHeight),
-    0.25,
-    300
+    0.6,
+    320
   );
 
   const spline = new TrackSpline();
@@ -98,7 +102,12 @@ function bootstrap(): void {
 
   applyWeatherMode('day');
 
-  const unlockAudio = () => sound.unlock();
+  // Strictly only resume/unlock Web Audio when actively playing (never in menus!)
+  const unlockAudio = () => {
+    if (gameState === 'playing') {
+      sound.unlock();
+    }
+  };
   window.addEventListener('pointerdown', unlockAudio, { passive: true });
   window.addEventListener('keydown', unlockAudio, { passive: true });
 
@@ -128,13 +137,43 @@ function bootstrap(): void {
     focusVehicleIndex = 0;
     hud.setFocusIndex(0);
     loco.clearParticles();
+    loco.root.position.set(0, 0, 0);
+    loco.root.rotation.set(0, 0, 0);
+    loco.bodyGroup.position.set(0, 0, 0);
+    loco.bodyGroup.rotation.set(0, 0, 0);
+
     environment.reset(anchorS);
     stationManager.reset(anchorS);
+
+    const loadFrac = physics.getConsistSpecs().staticLoadFrac;
+    placeTrainOnSpline(anchorS, 0, 0, 0);
+    loco.updateVisuals(
+      0.016,
+      0,
+      0,
+      0,
+      0,
+      false,
+      currentWeather === 'rain',
+      0,
+      0,
+      0,
+      0,
+      false,
+      false,
+      1.0,
+      loadFrac
+    );
+
     lhbRake.reset(anchorS);
+    lhbRake.update(spline, loco, anchorS, 0, 0.016, elapsed, 0, loadFrac);
     aiTrains.reset();
     hud.setThrottleUI(0);
+
     if (!keepCamera) {
       camCtrl.resetView();
+      camCtrl.update(camera, loco, spline, anchorS, 0.016, false, loco.root);
+      hud.setCameraLabel(camCtrl.mode);
     }
   };
 
@@ -160,6 +199,35 @@ function bootstrap(): void {
     hud.setLocoLabel(`${pal.className} ${pal.shed} #${pal.roadNumber}`);
   };
 
+  const applyConsist = (carCount: number, carType: CarType) => {
+    stats.carCount = carCount;
+    stats.carType = carType;
+    savePlayerStats(stats);
+    physics.setConsist(carCount, carType);
+    lhbRake.setConsist(carCount, carType);
+    hud.setConsist(carCount, carType);
+    if (focusVehicleIndex > carCount) {
+      focusVehicleIndex = 0;
+    }
+    camCtrl.setFocusIndex(focusVehicleIndex);
+    hud.setFocusIndex(focusVehicleIndex);
+  };
+
+  const setPausedState = (pause: boolean) => {
+    if (pause && gameState === 'playing') {
+      gameState = 'paused';
+      physics.setServiceBrake(false);
+      physics.setSander(false);
+      sound.setHorn(false);
+      sound.exitToMenu();
+      hud.setPausedUI(true);
+    } else if (!pause && gameState === 'paused') {
+      gameState = 'playing';
+      hud.setPausedUI(false);
+      sound.enterGameplay();
+    }
+  };
+
   const hud = new HUD(hudRoot, {
     onThrottleChange: (notch) => {
       sound.unlock();
@@ -173,6 +241,10 @@ function bootstrap(): void {
       sound.unlock();
       physics.toggleEmergencyBrake();
     },
+    onSandHold: (held) => {
+      sound.unlock();
+      physics.setSander(held);
+    },
     onHornHold: (held) => {
       sound.setHorn(held);
       physics.recordHorn(held);
@@ -182,8 +254,9 @@ function bootstrap(): void {
       hud.setCameraLabel(mode);
     },
     onFocusVehicle: (index) => {
-      focusVehicleIndex = index;
-      camCtrl.setFocusIndex(index);
+      focusVehicleIndex =
+        stats.carCount === 0 ? 0 : Math.min(stats.carCount, Math.max(0, index));
+      camCtrl.setFocusIndex(focusVehicleIndex);
       hud.setCameraLabel(camCtrl.mode);
     },
     onCycleWeather: () => {
@@ -200,12 +273,21 @@ function bootstrap(): void {
     onToggleFullscreen: () => {
       void toggleFullscreenLandscape();
     },
+    onTogglePause: () => {
+      setPausedState(gameState !== 'paused');
+    },
+    onResumeGame: () => {
+      setPausedState(false);
+    },
     onOpenMenu: () => {
       gameState = 'menu';
       focusVehicleIndex = 0;
       physics.setThrottle(0);
       physics.setServiceBrake(false);
+      physics.setSander(false);
       sound.setHorn(false);
+      sound.exitToMenu();
+      hud.setPausedUI(false);
       savePlayerStats(stats);
       hud.setVisible(false);
       mainMenu.syncStats(stats);
@@ -214,22 +296,31 @@ function bootstrap(): void {
     },
     onContinueRoute: () => physics.continueToNextStation(),
     onResetOnTrack: resetOnTrack,
-    onRestartRun: () => resetAll(),
+    onRestartRun: () => {
+      hud.setPausedUI(false);
+      gameState = 'playing';
+      resetAll();
+      sound.enterGameplay(true);
+    },
   });
 
   const mainMenu = new MainMenu(menuRoot, stats, {
     onSelectLoco: (id) => {
-      sound.unlock();
       applySelectedLoco(id);
     },
+    onConsistChange: (carCount, carType) => {
+      applyConsist(carCount, carType);
+    },
     onPlayRoute: () => {
-      sound.unlock();
       gameState = 'playing';
+      applyConsist(stats.carCount, stats.carType);
       resetAll(true);
       mainMenu.setVisible(false);
       hud.setVisible(true);
+      hud.setPausedUI(false);
       hud.setCameraLabel('chase');
       camCtrl.setShowcaseMode(false);
+      sound.enterGameplay(true);
     },
     onGraphicsChange: (preset) => applyGraphicsPreset(preset),
     onVolumeChange: (vol) => {
@@ -240,15 +331,40 @@ function bootstrap(): void {
   });
 
   applySelectedLoco(stats.selectedLoco);
+  applyConsist(stats.carCount, stats.carType);
   hud.setVisible(false);
   mainMenu.setVisible(true);
+
+  (window as unknown as {
+    __railrushDebug?: () => Record<string, unknown>;
+  }).__railrushDebug = () => {
+    const specs = physics.getConsistSpecs();
+    return {
+      gameState,
+      audioState: sound.getAudioState(),
+      audioActive: sound.isGameplayAudioActive,
+      speedKmh: Math.round(physics.speedMs * 3.6 * 10) / 10,
+      throttleNotch: physics.throttleNotch,
+      carCount: physics.carCount,
+      carType: physics.carType,
+      totalMassTonnes: specs.tonnes,
+      staticLoadFrac: specs.staticLoadFrac,
+      brakePressureActive: physics.serviceBrakeHeld || physics.emergencyBrakeActive,
+      sanderHeld: physics.sanderHeld,
+    };
+  };
 
   document.addEventListener('fullscreenchange', () => {
     hud.setFullscreenUI(Boolean(document.fullscreenElement));
   });
 
   window.addEventListener('keydown', (e) => {
-    if (e.repeat || gameState !== 'playing') return;
+    if (e.repeat) return;
+    if ((e.key === 'p' || e.key === 'P' || e.key === 'Escape') && gameState !== 'menu') {
+      setPausedState(gameState !== 'paused');
+      return;
+    }
+    if (gameState !== 'playing') return;
     if (e.key === 'w' || e.key === 'W' || e.key === 'ArrowUp') {
       physics.setThrottle(physics.throttleNotch + 1);
     } else if (e.key === 's' || e.key === 'S' || e.key === 'ArrowDown') {
@@ -257,6 +373,8 @@ function bootstrap(): void {
       physics.setServiceBrake(true);
     } else if (e.key === 'e' || e.key === 'E') {
       physics.toggleEmergencyBrake();
+    } else if (e.key === 'x' || e.key === 'X' || e.key === 'f' || e.key === 'F') {
+      physics.setSander(true);
     } else if (e.key === 'h' || e.key === 'H') {
       sound.setHorn(true);
       physics.recordHorn(true);
@@ -280,6 +398,8 @@ function bootstrap(): void {
     if (gameState !== 'playing') return;
     if (e.key === ' ' || e.key === 'b' || e.key === 'B') {
       physics.setServiceBrake(false);
+    } else if (e.key === 'x' || e.key === 'X' || e.key === 'f' || e.key === 'F') {
+      physics.setSander(false);
     } else if (e.key === 'h' || e.key === 'H') {
       sound.setHorn(false);
     }
@@ -366,15 +486,21 @@ function bootstrap(): void {
     requestAnimationFrame(animate);
     const dt = Math.min(0.05, Math.max(0.001, (now - lastTime) / 1000));
     lastTime = now;
-    elapsed += dt;
 
+    if (gameState === 'paused') {
+      renderer.render(scene, camera);
+      return;
+    }
+
+    elapsed += dt;
     const isRaining = currentWeather === 'rain';
 
     if (gameState === 'menu') {
+      const loadFrac = physics.getConsistSpecs().staticLoadFrac;
       spline.ensureWindow(START_S);
       placeTrainOnSpline(START_S);
-      loco.updateVisuals(dt, 0, 0, 0, 0, false, isRaining, 0, 0, 0, 0, false);
-      lhbRake.update(spline, loco, START_S, 0, dt, elapsed);
+      loco.updateVisuals(dt, 0, 0, 0, 0, false, isRaining, 0, 0, 0, 0, false, false, 1.0, loadFrac);
+      lhbRake.update(spline, loco, START_S, 0, dt, elapsed, 0, loadFrac);
       environment.update(camera.position, loco.root.position, START_S, 0, false, dt);
       stationManager.update(START_S, elapsed);
       camCtrl.update(camera, loco, spline, START_S, dt);
@@ -399,10 +525,27 @@ function bootstrap(): void {
       }
     }
 
-    if (telemetry.derailStage === 2 && prevDerailStage < 2) {
+    // Mobile Haptic Vibration & Camera Shake Feedback
+    if (telemetry.justTriggeredEBrake) {
+      triggerHaptic('ebrake');
+    }
+    if (telemetry.isWheelSlip) {
+      triggerHaptic('slip');
+    }
+    if ((telemetry.isCurveOverspeed || telemetry.derailStage === 1) && telemetry.speedKmh > 12) {
+      triggerHaptic('overspeed');
+    }
+    if (telemetry.couplerSlackJerkTriggered) {
+      camCtrl.triggerShake(0.18);
+    }
+    if (telemetry.derailStage === 1 && prevDerailStage === 0) {
+      camCtrl.triggerShake(0.26);
+    } else if (telemetry.derailStage === 2 && prevDerailStage < 2) {
+      triggerHaptic('derail');
       camCtrl.triggerShake(0.45);
     } else if (telemetry.derailStage === 3 && prevDerailStage < 3) {
       sound.triggerCrash();
+      triggerHaptic('derail');
       camCtrl.triggerShake(0.75);
     }
     prevDerailStage = telemetry.derailStage;
@@ -437,7 +580,8 @@ function bootstrap(): void {
         telemetry.pitchRad,
         telemetry.emitSparks,
         emitDust,
-        3.2
+        3.2,
+        telemetry.staticLoadFrac
       );
 
       lhbRake.stepProgressiveDerailment(
@@ -468,11 +612,21 @@ function bootstrap(): void {
         telemetry.pitchRad,
         telemetry.emitSparks,
         false,
-        telemetry.derailStage === 1 ? 3.2 : 1.0
+        telemetry.derailStage === 1 ? 3.2 : 1.0,
+        telemetry.staticLoadFrac
       );
 
-      // 2. Update 6 LHB Express Coaches + dynamic world-space 3D couplers & gangways
-      lhbRake.update(spline, loco, telemetry.s, telemetry.speedMs, dt, elapsed);
+      // 2. Update 0-24 car Consist + dynamic world-space 3D couplers, gangways & coil springs
+      lhbRake.update(
+        spline,
+        loco,
+        telemetry.s,
+        telemetry.speedMs,
+        dt,
+        elapsed,
+        telemetry.pitchRad,
+        telemetry.staticLoadFrac
+      );
     }
 
     // 3. Update double-track oncoming AI Express & Freight trains
@@ -493,10 +647,12 @@ function bootstrap(): void {
       dt
     );
     stationManager.update(telemetry.s, elapsed);
+    const clampedFocus =
+      stats.carCount === 0 ? 0 : Math.min(stats.carCount, focusVehicleIndex);
     const focusTarget =
-      focusVehicleIndex === 0
+      clampedFocus === 0
         ? loco.root
-        : lhbRake.coaches[focusVehicleIndex - 1]?.root ?? loco.root;
+        : lhbRake.coaches[clampedFocus - 1]?.root ?? loco.root;
     camCtrl.update(camera, loco, spline, telemetry.s, dt, isDerailing, focusTarget);
     if (isDerailing) {
       focusVehicleIndex = 0;

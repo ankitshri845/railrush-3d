@@ -5,18 +5,18 @@ import { TrackSpline } from '../world/TrackSpline';
 export type CameraMode = 'chase' | 'cab' | 'flyby';
 
 const MIN_CHASE_DIST = 7.0;
-const MAX_CHASE_DIST = 65.0;
+const MAX_CHASE_DIST = 85.0;
 
 /**
  * 3-mode Camera Controller:
- * - Smooth Chase Cam: full 360° single-finger orbit, two-finger pinch-to-zoom (7–65 m),
- *   mouse wheel zoom, and smooth focus gliding onto LOCO or any coach C1–C6
+ * - Smooth Chase Cam: full 360° single-finger orbit, two-finger pinch-to-zoom (7–85 m),
+ *   mouse wheel zoom, and smooth focus gliding onto LOCO or any coach C1–C24
  * - Driver Cab Cam: inside lead cab looking through protective windshield grille with suspension bob
  * - Scenic Side/Flyby Cam: dynamic trackside camera watching the entire rake thunder past
  */
 export class CameraController {
   public mode: CameraMode = 'chase';
-  public focusIndex = 0; // 0 = LOCO, 1..6 = C1..C6
+  public focusIndex = 0; // 0 = LOCO, 1..24 = C1..C24
 
   private readonly smoothPos = new THREE.Vector3();
   private readonly smoothLook = new THREE.Vector3();
@@ -152,7 +152,7 @@ export class CameraController {
   }
 
   public setFocusIndex(index: number): void {
-    this.focusIndex = Math.max(0, Math.min(6, Math.round(index)));
+    this.focusIndex = Math.max(0, Math.min(24, Math.round(index)));
     if (this.mode !== 'chase') {
       this.mode = 'chase';
       this.orbitYaw = 0.42;

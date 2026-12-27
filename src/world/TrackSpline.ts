@@ -32,7 +32,7 @@ export const HALF_GAUGE = TRACK_GAUGE * 0.5;
 export const ADJACENT_TRACK_OFFSET = -5.4; // Parallel broad-gauge mainline track center-to-center spacing
 
 export const STATION_INTERVAL_M = 2000;
-export const FIRST_STATION_S = 1800;
+export const FIRST_STATION_S = 2280;
 export const STOP_ZONE_HALF_LEN = 24;
 export const MAX_ROUTE_SPEED_KMH = 130;
 
@@ -80,7 +80,7 @@ export class TrackSpline {
 
   constructor() {
     this.seedStart();
-    this.ensureWindow(220);
+    this.ensureWindow(680);
   }
 
   private seedStart(): void {
@@ -93,7 +93,7 @@ export class TrackSpline {
     this.splineSegIdx = 1;
   }
 
-  public reset(anchorS = 220): void {
+  public reset(anchorS = 680): void {
     this.waypoints.length = 0;
     this.frames.length = 0;
     this.zoneSpeedCache.clear();
@@ -101,7 +101,7 @@ export class TrackSpline {
     this.splineHeadS = 0;
     this.waypointHeading = 0;
     this.seedStart();
-    this.ensureWindow(Math.max(220, anchorS));
+    this.ensureWindow(Math.max(680, anchorS));
   }
 
   private appendWaypoint(p: THREE.Vector3): void {
@@ -118,18 +118,24 @@ export class TrackSpline {
     const nearStation = cycleOffset < 220 || cycleOffset > STATION_INTERVAL_M - 220;
 
     const blockLocal = approxS % STATION_INTERVAL_M;
-    const nearBridge = blockLocal >= 640 && blockLocal <= 940;
-    const nearCrossing = blockLocal >= 1200 && blockLocal <= 1450;
+    const nearBridge =
+      approxS < STATION_INTERVAL_M
+        ? approxS >= 1060 && approxS <= 1380
+        : blockLocal >= 640 && blockLocal <= 940;
+    const nearCrossing =
+      approxS < STATION_INTERVAL_M
+        ? approxS >= 1560 && approxS <= 1800
+        : blockLocal >= 1200 && blockLocal <= 1450;
 
     let dHeading = 0;
     let targetY = 0;
 
-    if (idx <= 2 || nearStation) {
+    if (idx <= 7 || nearStation) {
       dHeading = 0;
       targetY = 0;
     } else if (nearBridge) {
       dHeading = Math.sin(idx * 0.7) * 0.04;
-      targetY = 7.6;
+      targetY = 6.2;
     } else if (nearCrossing) {
       dHeading = 0;
       targetY = 0.0;
@@ -138,13 +144,13 @@ export class TrackSpline {
       const waveB = Math.cos(idx * 0.37 - 0.8);
       dHeading = waveA * 0.25 + waveB * 0.13;
       const elevWave = Math.max(0, Math.sin((blockLocal / STATION_INTERVAL_M) * Math.PI * 1.15));
-      targetY = elevWave * 7.8;
+      targetY = elevWave * 5.8;
     }
 
     this.waypointHeading += dHeading;
     const dx = Math.sin(this.waypointHeading) * WAYPOINT_STEP_M;
     const dz = Math.cos(this.waypointHeading) * WAYPOINT_STEP_M;
-    const nextY = this.waypointHeadPos.y + (targetY - this.waypointHeadPos.y) * 0.45;
+    const nextY = this.waypointHeadPos.y + (targetY - this.waypointHeadPos.y) * 0.36;
 
     this.waypointHeadPos = new THREE.Vector3(
       this.waypointHeadPos.x + dx,
@@ -184,7 +190,8 @@ export class TrackSpline {
 
   public ensureWindow(centerS: number): void {
     const targetHeadS = centerS + 780;
-    const minTailS = Math.max(0, centerS - 480);
+    const minTailS = Math.max(0, centerS - 960);
+    const framesBefore = this.frames.length;
 
     const posA = new THREE.Vector3();
     const posB = new THREE.Vector3();
@@ -254,7 +261,7 @@ export class TrackSpline {
     }
 
     const span = 8;
-    const startCalc = Math.max(0, this.frames.length - 450);
+    const startCalc = Math.max(0, framesBefore - span * 2);
     for (let i = startCalc; i < this.frames.length; i++) {
       const iPrev = Math.max(0, i - span);
       const iNext = Math.min(this.frames.length - 1, i + span);
@@ -273,6 +280,56 @@ export class TrackSpline {
       this.frames.splice(0, dropCount);
       this.baseFrameIndex += dropCount;
     }
+  }
+
+  public findSafeStraightRestoreS(
+    beforeS: number,
+    minAllowedS = 680,
+    consistTailM = 160
+  ): number {
+    const tailMargin = Math.max(150, Math.min(620, consistTailM));
+    this.reset(Math.max(minAllowedS, beforeS));
+    const minValid = Math.max(minAllowedS, this.baseFrameIndex * SAMPLE_STEP_M + tailMargin + 20);
+    const searchStart = Math.max(minValid, beforeS - 85);
+
+    const isConsistClearAndStraight = (candS: number): boolean => {
+      const blockMin = Math.max(0, Math.floor((candS - tailMargin) / STATION_INTERVAL_M));
+      const blockMax = Math.floor((candS + 200) / STATION_INTERVAL_M);
+      for (let b = blockMin; b <= blockMax; b++) {
+        const stS = FIRST_STATION_S + b * STATION_INTERVAL_M;
+        const crossS = b * STATION_INTERVAL_M + 1320;
+        // Entire train [candS - tailMargin .. candS + 18] must clear station roof/platform & phatak
+        if (candS + 18 >= stS - 125 && candS - tailMargin <= stS + 125) return false;
+        if (candS + 18 >= crossS - 26 && candS - tailMargin <= crossS + 26) return false;
+      }
+
+      if (this.getZoneSpeedLimitKmh(candS) < MAX_ROUTE_SPEED_KMH) return false;
+      for (let probe = candS - Math.min(tailMargin, 240); probe <= candS + 30; probe += 15) {
+        const f = this.sampleAt(probe);
+        if (Math.abs(f.curvature) > 0.0014) return false;
+      }
+      return true;
+    };
+
+    for (let cand = searchStart; cand >= minValid; cand -= 12) {
+      if (isConsistClearAndStraight(cand)) {
+        this.reset(cand);
+        return cand;
+      }
+    }
+
+    // Fallback: step back safely to start straight corridor
+    const fallback = Math.max(minAllowedS, beforeS - 320);
+    this.reset(fallback);
+    for (let cand = fallback; cand >= Math.max(minAllowedS, fallback - 360); cand -= 12) {
+      if (isConsistClearAndStraight(cand)) {
+        this.reset(cand);
+        return cand;
+      }
+    }
+
+    this.reset(minAllowedS);
+    return minAllowedS;
   }
 
   public sampleAt(s: number): TrackFrame {
@@ -427,8 +484,10 @@ export class TrackSpline {
     sEnd: number
   ): { startS: number; endS: number } | null {
     const blockIdx = Math.floor(((sStart + sEnd) * 0.5) / STATION_INTERVAL_M);
-    const bStart = blockIdx * STATION_INTERVAL_M + 720;
-    const bEnd = blockIdx * STATION_INTERVAL_M + 860;
+    const localStart = blockIdx === 0 ? 1160 : 720;
+    const localEnd = blockIdx === 0 ? 1300 : 860;
+    const bStart = blockIdx * STATION_INTERVAL_M + localStart;
+    const bEnd = blockIdx * STATION_INTERVAL_M + localEnd;
     if (bEnd >= sStart && bStart <= sEnd) {
       return { startS: bStart, endS: bEnd };
     }
@@ -437,7 +496,8 @@ export class TrackSpline {
 
   public static getLevelCrossingInRange(sStart: number, sEnd: number): number | null {
     const blockIdx = Math.floor(((sStart + sEnd) * 0.5) / STATION_INTERVAL_M);
-    const crossS = blockIdx * STATION_INTERVAL_M + 1320;
+    const localCross = blockIdx === 0 ? 1680 : 1320;
+    const crossS = blockIdx * STATION_INTERVAL_M + localCross;
     if (crossS >= sStart + 16 && crossS <= sEnd - 16) {
       return crossS;
     }
@@ -446,7 +506,11 @@ export class TrackSpline {
 
   public static getNextLevelCrossing(s: number): number {
     const blockIdx = Math.floor(s / STATION_INTERVAL_M);
-    const cand = blockIdx * STATION_INTERVAL_M + 1320;
-    return cand >= s - 15 ? cand : (blockIdx + 1) * STATION_INTERVAL_M + 1320;
+    const localCross = blockIdx === 0 ? 1680 : 1320;
+    const cand = blockIdx * STATION_INTERVAL_M + localCross;
+    if (cand >= s - 15) return cand;
+    const nextBlock = blockIdx + 1;
+    const nextLocal = nextBlock === 0 ? 1680 : 1320;
+    return nextBlock * STATION_INTERVAL_M + nextLocal;
   }
 }
